@@ -1,0 +1,219 @@
+# Prometheus Alert Rules for FPL Application
+groups:
+  - name: fpl-application
+    rules:
+      # API Response Time Alerts
+      - alert: HighAPIResponseTime
+        expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{job="backend-api"}[5m])) > 2
+        for: 2m
+        labels:
+          severity: warning
+          service: backend-api
+        annotations:
+          summary: "High API response time detected"
+          description: "API response time 95th percentile is {{ $value }}s for {{ $labels.instance }}"
+
+      - alert: CriticalAPIResponseTime
+        expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{job="backend-api"}[5m])) > 5
+        for: 1m
+        labels:
+          severity: critical
+          service: backend-api
+        annotations:
+          summary: "Critical API response time detected"
+          description: "API response time 95th percentile is {{ $value }}s for {{ $labels.instance }}"
+
+      # Error Rate Alerts
+      - alert: HighErrorRate
+        expr: rate(http_requests_total{job="backend-api",status=~"5.."}[5m]) / rate(http_requests_total{job="backend-api"}[5m]) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+          service: backend-api
+        annotations:
+          summary: "High error rate detected"
+          description: "Error rate is {{ $value | humanizePercentage }} for {{ $labels.instance }}"
+
+      - alert: CriticalErrorRate
+        expr: rate(http_requests_total{job="backend-api",status=~"5.."}[5m]) / rate(http_requests_total{job="backend-api"}[5m]) > 0.20
+        for: 1m
+        labels:
+          severity: critical
+          service: backend-api
+        annotations:
+          summary: "Critical error rate detected"
+          description: "Error rate is {{ $value | humanizePercentage }} for {{ $labels.instance }}"
+
+      # Service Health Alerts
+      - alert: ServiceDown
+        expr: up{job=~"backend-api|ml-service|websocket"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service is down"
+          description: "{{ $labels.job }} service at {{ $labels.instance }} is down"
+
+      - alert: ServiceUnhealthy
+        expr: probe_success{job="health-checks"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Service health check failed"
+          description: "Health check failed for {{ $labels.instance }}"
+
+      # WebSocket Connection Alerts
+      - alert: HighWebSocketConnections
+        expr: websocket_connections_active > 800
+        for: 5m
+        labels:
+          severity: warning
+          service: websocket
+        annotations:
+          summary: "High WebSocket connection count"
+          description: "WebSocket connections count is {{ $value }} on {{ $labels.instance }}"
+
+      - alert: WebSocketConnectionErrors
+        expr: rate(websocket_connection_errors_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: warning
+          service: websocket
+        annotations:
+          summary: "High WebSocket connection error rate"
+          description: "WebSocket connection error rate is {{ $value }} per second on {{ $labels.instance }}"
+
+      # ML Service Alerts
+      - alert: MLModelPredictionLatency
+        expr: histogram_quantile(0.95, rate(ml_prediction_duration_seconds_bucket[5m])) > 10
+        for: 3m
+        labels:
+          severity: warning
+          service: ml-service
+        annotations:
+          summary: "ML model prediction latency is high"
+          description: "ML prediction latency 95th percentile is {{ $value }}s for {{ $labels.instance }}"
+
+      - alert: MLModelAccuracyDrop
+        expr: ml_model_accuracy < 0.7
+        for: 5m
+        labels:
+          severity: warning
+          service: ml-service
+        annotations:
+          summary: "ML model accuracy has dropped"
+          description: "ML model accuracy is {{ $value }} for {{ $labels.model_name }} on {{ $labels.instance }}"
+
+      # Queue and Background Job Alerts
+      - alert: HighQueueSize
+        expr: job_queue_size > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Job queue size is high"
+          description: "Job queue size is {{ $value }} for {{ $labels.queue_name }} on {{ $labels.instance }}"
+
+      - alert: JobProcessingErrors
+        expr: rate(job_processing_errors_total[5m]) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High job processing error rate"
+          description: "Job processing error rate is {{ $value }} per second for {{ $labels.job_type }}"
+
+      # Cache Hit Rate Alerts
+      - alert: LowCacheHitRate
+        expr: redis_cache_hit_rate < 0.8
+        for: 5m
+        labels:
+          severity: warning
+          service: redis
+        annotations:
+          summary: "Cache hit rate is low"
+          description: "Cache hit rate is {{ $value | humanizePercentage }} for {{ $labels.instance }}"
+
+      # Application-specific Business Logic Alerts
+      - alert: FPLDataSyncFailure
+        expr: time() - fpl_data_last_sync_timestamp > 3600
+        for: 5m
+        labels:
+          severity: critical
+          service: fpl-sync
+        annotations:
+          summary: "FPL data sync failure"
+          description: "FPL data has not been synced for over 1 hour. Last sync: {{ $value | humanizeDuration }} ago"
+
+      - alert: HighUserRegistrationRate
+        expr: rate(user_registrations_total[1h]) > 100
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "High user registration rate"
+          description: "User registration rate is {{ $value }} per hour"
+
+      - alert: SuspiciousLoginActivity
+        expr: rate(failed_login_attempts_total[5m]) > 50
+        for: 2m
+        labels:
+          severity: warning
+          security: true
+        annotations:
+          summary: "Suspicious login activity detected"
+          description: "Failed login attempts rate is {{ $value }} per second"
+
+      # Memory and Resource Alerts
+      - alert: HighMemoryUsage
+        expr: (container_memory_usage_bytes / container_spec_memory_limit_bytes) > 0.9
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory usage"
+          description: "Container {{ $labels.name }} memory usage is {{ $value | humanizePercentage }}"
+
+      - alert: HighCPUUsage
+        expr: rate(container_cpu_usage_seconds_total[5m]) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage"
+          description: "Container {{ $labels.name }} CPU usage is {{ $value | humanizePercentage }}"
+
+      # API Rate Limiting Alerts
+      - alert: HighRateLimitHits
+        expr: rate(rate_limit_hits_total[5m]) > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High rate limit hits"
+          description: "Rate limit hits are {{ $value }} per second for {{ $labels.endpoint }}"
+
+  - name: fpl-sla
+    rules:
+      # SLA Alerts (99.9% uptime = 43.2 minutes downtime per month)
+      - alert: SLAViolation
+        expr: (1 - (rate(http_requests_total{status!~"5.."}[1h]) / rate(http_requests_total[1h]))) > 0.001
+        for: 5m
+        labels:
+          severity: critical
+          sla: true
+        annotations:
+          summary: "SLA violation detected"
+          description: "Service availability is below 99.9% over the last hour"
+
+      # Response time SLA
+      - alert: ResponseTimeSLAViolation
+        expr: histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[1h])) > 3
+        for: 5m
+        labels:
+          severity: critical
+          sla: true
+        annotations:
+          summary: "Response time SLA violation"
+          description: "99th percentile response time is {{ $value }}s over the last hour"

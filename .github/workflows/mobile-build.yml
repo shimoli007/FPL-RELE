@@ -1,0 +1,741 @@
+name: Mobile App Build and Distribution
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths: 
+      - 'fpl-mobile-app/mobile/**'
+      - '.github/workflows/mobile-build.yml'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'fpl-mobile-app/mobile/**'
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Platform to build'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - ios
+          - android
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+          - development
+          - preview
+          - production
+      distribute:
+        description: 'Distribute to app stores/testing platforms'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: mobile-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '18'
+  EXPO_CLI_VERSION: 'latest'
+
+jobs:
+  # Setup and validation
+  setup-and-validate:
+    name: Setup and Validate
+    runs-on: ubuntu-latest
+    
+    outputs:
+      should_build_ios: ${{ steps.platform.outputs.should_build_ios }}
+      should_build_android: ${{ steps.platform.outputs.should_build_android }}
+      build_type: ${{ steps.build_type.outputs.build_type }}
+      version: ${{ steps.version.outputs.version }}
+      build_number: ${{ steps.version.outputs.build_number }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine build platforms
+        id: platform
+        run: |
+          PLATFORM="${{ github.event.inputs.platform }}"
+          if [[ -z "$PLATFORM" || "$PLATFORM" == "both" ]]; then
+            echo "should_build_ios=true" >> $GITHUB_OUTPUT
+            echo "should_build_android=true" >> $GITHUB_OUTPUT
+          elif [[ "$PLATFORM" == "ios" ]]; then
+            echo "should_build_ios=true" >> $GITHUB_OUTPUT
+            echo "should_build_android=false" >> $GITHUB_OUTPUT
+          elif [[ "$PLATFORM" == "android" ]]; then
+            echo "should_build_ios=false" >> $GITHUB_OUTPUT
+            echo "should_build_android=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Determine build type
+        id: build_type
+        run: |
+          BUILD_TYPE="${{ github.event.inputs.build_type }}"
+          if [[ -z "$BUILD_TYPE" ]]; then
+            if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+              BUILD_TYPE="production"
+            elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
+              BUILD_TYPE="preview"
+            else
+              BUILD_TYPE="development"
+            fi
+          fi
+          echo "build_type=$BUILD_TYPE" >> $GITHUB_OUTPUT
+          echo "Build type: $BUILD_TYPE"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/mobile/package-lock.json
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/mobile
+        run: npm ci
+
+      - name: Calculate version and build number
+        id: version
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Get version from package.json
+          VERSION=$(node -p "require('./package.json').version")
+          
+          # Calculate build number based on commits
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+          
+          # For production builds, use clean version
+          if [[ "${{ steps.build_type.outputs.build_type }}" == "production" ]]; then
+            FULL_VERSION="$VERSION"
+          else
+            # For development/preview, add branch and commit info
+            BRANCH_NAME="${{ github.ref_name }}"
+            COMMIT_SHORT=$(git rev-parse --short HEAD)
+            FULL_VERSION="$VERSION-$BRANCH_NAME-$COMMIT_SHORT"
+          fi
+          
+          echo "version=$FULL_VERSION" >> $GITHUB_OUTPUT
+          echo "build_number=$BUILD_NUMBER" >> $GITHUB_OUTPUT
+          echo "App version: $FULL_VERSION (build $BUILD_NUMBER)"
+
+      - name: Validate app configuration
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Check if required configuration files exist
+          if [[ ! -f "app.json" && ! -f "app.config.js" ]]; then
+            echo "❌ Missing app.json or app.config.js"
+            exit 1
+          fi
+          
+          # Validate Expo configuration
+          npx expo config --type introspect > /tmp/expo-config.json
+          
+          # Check required fields
+          if ! jq -e '.expo.name' /tmp/expo-config.json >/dev/null; then
+            echo "❌ Missing app name in Expo config"
+            exit 1
+          fi
+          
+          if ! jq -e '.expo.slug' /tmp/expo-config.json >/dev/null; then
+            echo "❌ Missing app slug in Expo config"
+            exit 1
+          fi
+          
+          echo "✅ App configuration validated"
+
+  # Run tests before building
+  mobile-tests:
+    name: Mobile Tests
+    runs-on: ubuntu-latest
+    needs: setup-and-validate
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/mobile/package-lock.json
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/mobile
+        run: npm ci
+
+      - name: Run linting
+        working-directory: fpl-mobile-app/mobile
+        run: npm run lint
+
+      - name: Run type checking
+        working-directory: fpl-mobile-app/mobile
+        run: npm run type-check
+
+      - name: Run unit tests
+        working-directory: fpl-mobile-app/mobile
+        run: npm run test:unit -- --coverage --watchAll=false
+
+      - name: Upload test coverage
+        uses: codecov/codecov-action@v3
+        with:
+          file: fpl-mobile-app/mobile/coverage/lcov.info
+          flags: mobile-build
+          name: mobile-build-coverage
+
+  # Android build
+  build-android:
+    name: Build Android
+    runs-on: ubuntu-latest
+    needs: [setup-and-validate, mobile-tests]
+    if: needs.setup-and-validate.outputs.should_build_android == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/mobile/package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v2
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/mobile
+        run: npm ci
+
+      - name: Setup Expo CLI
+        run: npm install -g @expo/cli@${{ env.EXPO_CLI_VERSION }}
+
+      - name: Setup EAS CLI
+        run: npm install -g eas-cli@latest
+
+      - name: Configure EAS
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Login to Expo
+          echo "${{ secrets.EXPO_TOKEN }}" | eas login --username "${{ secrets.EXPO_USERNAME }}" --password-stdin
+          
+          # Verify EAS configuration
+          if [[ ! -f "eas.json" ]]; then
+            echo "Creating default EAS configuration..."
+            cat > eas.json << 'EOF'
+          {
+            "cli": {
+              "version": ">= 3.0.0"
+            },
+            "build": {
+              "development": {
+                "developmentClient": true,
+                "distribution": "internal",
+                "channel": "development"
+              },
+              "preview": {
+                "distribution": "internal",
+                "channel": "preview"
+              },
+              "production": {
+                "channel": "production"
+              }
+            },
+            "submit": {
+              "production": {}
+            }
+          }
+          EOF
+          fi
+
+      - name: Configure Android signing
+        if: needs.setup-and-validate.outputs.build_type == 'production'
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Create keystore from base64 secret
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android-keystore.jks
+          
+          # Configure signing in eas.json
+          cat > /tmp/android-credentials.json << EOF
+          {
+            "android": {
+              "keystore": {
+                "keystorePath": "android-keystore.jks",
+                "keystorePassword": "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}",
+                "keyAlias": "${{ secrets.ANDROID_KEY_ALIAS }}",
+                "keyPassword": "${{ secrets.ANDROID_KEY_PASSWORD }}"
+              }
+            }
+          }
+          EOF
+          
+          # Update EAS configuration with credentials
+          jq '.build.production.android = input' eas.json /tmp/android-credentials.json > /tmp/eas-updated.json
+          mv /tmp/eas-updated.json eas.json
+
+      - name: Pre-build Android
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Update app version and build number
+          export APP_VERSION="${{ needs.setup-and-validate.outputs.version }}"
+          export BUILD_NUMBER="${{ needs.setup-and-validate.outputs.build_number }}"
+          
+          # Pre-build to generate native code
+          npx expo prebuild --platform android --clean
+
+      - name: Build Android APK/AAB
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          BUILD_TYPE="${{ needs.setup-and-validate.outputs.build_type }}"
+          
+          if [[ "$BUILD_TYPE" == "production" ]]; then
+            # Build production AAB for Play Store
+            eas build --platform android --profile production --non-interactive --no-wait
+            
+            # Also build APK for direct distribution
+            eas build --platform android --profile production --non-interactive --no-wait --build-type apk
+          else
+            # Build development/preview APK
+            eas build --platform android --profile "$BUILD_TYPE" --non-interactive --no-wait
+          fi
+
+      - name: Wait for build completion
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Wait for builds to complete and download artifacts
+          BUILD_TYPE="${{ needs.setup-and-validate.outputs.build_type }}"
+          
+          # Get build IDs
+          BUILD_IDS=$(eas build:list --platform android --status in-progress --limit 5 --json | jq -r '.[].id')
+          
+          for BUILD_ID in $BUILD_IDS; do
+            echo "Waiting for build $BUILD_ID to complete..."
+            
+            # Wait for build completion (timeout after 30 minutes)
+            timeout 1800 bash -c "
+              while true; do
+                STATUS=\$(eas build:view \$BUILD_ID --json | jq -r '.status')
+                if [[ \"\$STATUS\" == \"finished\" ]]; then
+                  echo \"Build \$BUILD_ID completed successfully\"
+                  break
+                elif [[ \"\$STATUS\" == \"errored\" || \"\$STATUS\" == \"canceled\" ]]; then
+                  echo \"Build \$BUILD_ID failed with status: \$STATUS\"
+                  exit 1
+                fi
+                sleep 30
+              done
+            " || (echo "Build timeout" && exit 1)
+            
+            # Download build artifact
+            DOWNLOAD_URL=$(eas build:view $BUILD_ID --json | jq -r '.artifacts.buildUrl')
+            if [[ "$DOWNLOAD_URL" != "null" && -n "$DOWNLOAD_URL" ]]; then
+              FILE_EXT="apk"
+              if [[ "$BUILD_TYPE" == "production" ]]; then
+                FILE_EXT="aab"
+              fi
+              
+              curl -L -o "fpl-android-$BUILD_TYPE-$BUILD_ID.$FILE_EXT" "$DOWNLOAD_URL"
+              echo "Downloaded: fpl-android-$BUILD_TYPE-$BUILD_ID.$FILE_EXT"
+            fi
+          done
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: android-builds
+          path: |
+            fpl-mobile-app/mobile/fpl-android-*
+          retention-days: 30
+
+  # iOS build
+  build-ios:
+    name: Build iOS
+    runs-on: macos-latest
+    needs: [setup-and-validate, mobile-tests]
+    if: needs.setup-and-validate.outputs.should_build_ios == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/mobile/package-lock.json
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '15.2'
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/mobile
+        run: npm ci
+
+      - name: Setup Expo CLI
+        run: npm install -g @expo/cli@${{ env.EXPO_CLI_VERSION }}
+
+      - name: Setup EAS CLI
+        run: npm install -g eas-cli@latest
+
+      - name: Configure EAS
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Login to Expo
+          echo "${{ secrets.EXPO_TOKEN }}" | eas login --username "${{ secrets.EXPO_USERNAME }}" --password-stdin
+
+      - name: Configure iOS signing
+        if: needs.setup-and-validate.outputs.build_type == 'production'
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Create iOS certificates and profiles from secrets
+          
+          # Distribution certificate
+          echo "${{ secrets.IOS_DISTRIBUTION_CERTIFICATE }}" | base64 -d > ios-dist-cert.p12
+          
+          # Provisioning profile
+          echo "${{ secrets.IOS_PROVISIONING_PROFILE }}" | base64 -d > ios-provisioning-profile.mobileprovision
+          
+          # Update EAS configuration with iOS credentials
+          cat > /tmp/ios-credentials.json << EOF
+          {
+            "ios": {
+              "distributionCertificate": {
+                "path": "ios-dist-cert.p12",
+                "password": "${{ secrets.IOS_DIST_CERT_PASSWORD }}"
+              },
+              "provisioningProfile": {
+                "path": "ios-provisioning-profile.mobileprovision"
+              }
+            }
+          }
+          EOF
+          
+          jq '.build.production.ios = input' eas.json /tmp/ios-credentials.json > /tmp/eas-updated.json
+          mv /tmp/eas-updated.json eas.json
+
+      - name: Pre-build iOS
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Update app version and build number
+          export APP_VERSION="${{ needs.setup-and-validate.outputs.version }}"
+          export BUILD_NUMBER="${{ needs.setup-and-validate.outputs.build_number }}"
+          
+          # Pre-build to generate native code
+          npx expo prebuild --platform ios --clean
+
+      - name: Build iOS IPA
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          BUILD_TYPE="${{ needs.setup-and-validate.outputs.build_type }}"
+          
+          if [[ "$BUILD_TYPE" == "production" ]]; then
+            # Build production IPA for App Store
+            eas build --platform ios --profile production --non-interactive --no-wait
+          else
+            # Build development/preview IPA
+            eas build --platform ios --profile "$BUILD_TYPE" --non-interactive --no-wait
+          fi
+
+      - name: Wait for iOS build completion
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Wait for build to complete and download artifact
+          BUILD_TYPE="${{ needs.setup-and-validate.outputs.build_type }}"
+          
+          # Get build ID
+          BUILD_ID=$(eas build:list --platform ios --status in-progress --limit 1 --json | jq -r '.[0].id')
+          
+          if [[ "$BUILD_ID" != "null" && -n "$BUILD_ID" ]]; then
+            echo "Waiting for iOS build $BUILD_ID to complete..."
+            
+            # Wait for build completion (timeout after 45 minutes for iOS)
+            timeout 2700 bash -c "
+              while true; do
+                STATUS=\$(eas build:view \$BUILD_ID --json | jq -r '.status')
+                if [[ \"\$STATUS\" == \"finished\" ]]; then
+                  echo \"iOS build \$BUILD_ID completed successfully\"
+                  break
+                elif [[ \"\$STATUS\" == \"errored\" || \"\$STATUS\" == \"canceled\" ]]; then
+                  echo \"iOS build \$BUILD_ID failed with status: \$STATUS\"
+                  exit 1
+                fi
+                sleep 30
+              done
+            " || (echo "iOS build timeout" && exit 1)
+            
+            # Download build artifact
+            DOWNLOAD_URL=$(eas build:view $BUILD_ID --json | jq -r '.artifacts.buildUrl')
+            if [[ "$DOWNLOAD_URL" != "null" && -n "$DOWNLOAD_URL" ]]; then
+              curl -L -o "fpl-ios-$BUILD_TYPE-$BUILD_ID.ipa" "$DOWNLOAD_URL"
+              echo "Downloaded: fpl-ios-$BUILD_TYPE-$BUILD_ID.ipa"
+            fi
+          fi
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: ios-builds
+          path: |
+            fpl-mobile-app/mobile/fpl-ios-*
+          retention-days: 30
+
+  # Distribution to testing platforms
+  distribute-testing:
+    name: Distribute for Testing
+    runs-on: ubuntu-latest
+    needs: [setup-and-validate, build-android, build-ios]
+    if: |
+      always() && 
+      (needs.build-android.result == 'success' || needs.build-ios.result == 'success') &&
+      (github.ref == 'refs/heads/develop' || github.event.inputs.distribute == 'true') &&
+      needs.setup-and-validate.outputs.build_type != 'production'
+
+    steps:
+      - name: Download Android artifacts
+        if: needs.setup-and-validate.outputs.should_build_android == 'true'
+        uses: actions/download-artifact@v3
+        with:
+          name: android-builds
+          path: ./android-builds
+
+      - name: Download iOS artifacts
+        if: needs.setup-and-validate.outputs.should_build_ios == 'true'
+        uses: actions/download-artifact@v3
+        with:
+          name: ios-builds
+          path: ./ios-builds
+
+      - name: Distribute to Firebase App Distribution
+        run: |
+          # Install Firebase CLI
+          npm install -g firebase-tools
+          
+          # Authenticate with Firebase
+          echo "${{ secrets.FIREBASE_SERVICE_ACCOUNT }}" > firebase-service-account.json
+          export GOOGLE_APPLICATION_CREDENTIALS=firebase-service-account.json
+          
+          # Distribute Android APK
+          if [[ -n "$(ls ./android-builds/*.apk 2>/dev/null)" ]]; then
+            for apk in ./android-builds/*.apk; do
+              echo "Distributing Android: $apk"
+              firebase appdistribution:distribute "$apk" \
+                --app "${{ secrets.FIREBASE_ANDROID_APP_ID }}" \
+                --groups "internal-testers" \
+                --release-notes "Build from ${{ github.ref_name }} - ${{ github.sha }}"
+            done
+          fi
+          
+          # Distribute iOS IPA
+          if [[ -n "$(ls ./ios-builds/*.ipa 2>/dev/null)" ]]; then
+            for ipa in ./ios-builds/*.ipa; do
+              echo "Distributing iOS: $ipa"
+              firebase appdistribution:distribute "$ipa" \
+                --app "${{ secrets.FIREBASE_IOS_APP_ID }}" \
+                --groups "internal-testers" \
+                --release-notes "Build from ${{ github.ref_name }} - ${{ github.sha }}"
+            done
+          fi
+
+      - name: Distribute to TestFlight (iOS only)
+        if: needs.setup-and-validate.outputs.should_build_ios == 'true'
+        run: |
+          # Install App Store Connect API tools
+          pip3 install appstore-connect-api
+          
+          # Upload to TestFlight for internal testing
+          for ipa in ./ios-builds/*.ipa; do
+            if [[ -f "$ipa" ]]; then
+              echo "Uploading to TestFlight: $ipa"
+              # Use App Store Connect API to upload
+              # This is a simplified example - actual implementation would use proper API
+              echo "TestFlight upload would happen here for $ipa"
+            fi
+          done
+
+  # Production distribution
+  distribute-production:
+    name: Distribute to Production
+    runs-on: ubuntu-latest
+    needs: [setup-and-validate, build-android, build-ios]
+    if: |
+      always() && 
+      (needs.build-android.result == 'success' || needs.build-ios.result == 'success') &&
+      github.ref == 'refs/heads/main' &&
+      needs.setup-and-validate.outputs.build_type == 'production'
+
+    environment:
+      name: mobile-production
+      url: https://play.google.com/store/apps/details?id=com.fplapp.mobile
+
+    steps:
+      - name: Manual approval for production distribution
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ secrets.GITHUB_TOKEN }}
+          approvers: ${{ secrets.MOBILE_PRODUCTION_APPROVERS }}
+          minimum-approvals: 1
+          issue-title: "📱 Mobile Production Distribution Approval"
+          issue-body: |
+            ## Mobile Production Distribution Request
+            
+            **Version**: ${{ needs.setup-and-validate.outputs.version }}
+            **Build Number**: ${{ needs.setup-and-validate.outputs.build_number }}
+            **Branch**: ${{ github.ref_name }}
+            **Commit**: ${{ github.sha }}
+            
+            ### Builds Ready for Distribution
+            ${{ needs.setup-and-validate.outputs.should_build_android == 'true' && '- ✅ Android (Google Play Store)' || '' }}
+            ${{ needs.setup-and-validate.outputs.should_build_ios == 'true' && '- ✅ iOS (App Store)' || '' }}
+            
+            **Please review and approve for production distribution.**
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: android-builds
+          path: ./builds
+        if: needs.setup-and-validate.outputs.should_build_android == 'true'
+
+      - name: Download iOS artifacts
+        uses: actions/download-artifact@v3
+        with:
+          name: ios-builds
+          path: ./builds
+        if: needs.setup-and-validate.outputs.should_build_ios == 'true'
+
+      - name: Publish to Google Play Store
+        if: needs.setup-and-validate.outputs.should_build_android == 'true'
+        run: |
+          # Install Play Store publishing tools
+          pip3 install google-api-python-client google-auth-httplib2 google-auth-oauthlib
+          
+          # Upload AAB to Play Store
+          for aab in ./builds/*.aab; do
+            if [[ -f "$aab" ]]; then
+              echo "Publishing to Play Store: $aab"
+              # Use Google Play Console API
+              # This would require actual implementation with Play Console API
+              echo "Play Store upload would happen here for $aab"
+            fi
+          done
+
+      - name: Publish to App Store
+        if: needs.setup-and-validate.outputs.should_build_ios == 'true'
+        run: |
+          # Use App Store Connect API to submit for review
+          for ipa in ./builds/*.ipa; do
+            if [[ -f "$ipa" ]]; then
+              echo "Submitting to App Store: $ipa"
+              # This would use App Store Connect API
+              echo "App Store submission would happen here for $ipa"
+            fi
+          done
+
+  # Notification
+  notify-build-status:
+    name: Notify Build Status
+    runs-on: ubuntu-latest
+    needs: [setup-and-validate, mobile-tests, build-android, build-ios]
+    if: always()
+
+    steps:
+      - name: Determine overall status
+        id: status
+        run: |
+          ANDROID_STATUS="${{ needs.build-android.result }}"
+          IOS_STATUS="${{ needs.build-ios.result }}"
+          TEST_STATUS="${{ needs.mobile-tests.result }}"
+          
+          if [[ "$TEST_STATUS" != "success" ]]; then
+            STATUS="failure"
+            MESSAGE="❌ Mobile build failed - tests did not pass"
+          elif [[ "$ANDROID_STATUS" == "success" && "$IOS_STATUS" == "success" ]]; then
+            STATUS="success"
+            MESSAGE="✅ Mobile builds completed successfully (iOS + Android)"
+          elif [[ "$ANDROID_STATUS" == "success" || "$IOS_STATUS" == "success" ]]; then
+            STATUS="partial_success"
+            MESSAGE="⚠️ Mobile build partially successful"
+          else
+            STATUS="failure"
+            MESSAGE="❌ Mobile builds failed"
+          fi
+          
+          echo "status=$STATUS" >> $GITHUB_OUTPUT
+          echo "message=$MESSAGE" >> $GITHUB_OUTPUT
+
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          channel: '#fpl-mobile'
+          custom_payload: |
+            {
+              "text": "${{ steps.status.outputs.message }}",
+              "attachments": [
+                {
+                  "color": "${{ steps.status.outputs.status == 'success' && 'good' || steps.status.outputs.status == 'partial_success' && 'warning' || 'danger' }}",
+                  "fields": [
+                    {
+                      "title": "Version",
+                      "value": "${{ needs.setup-and-validate.outputs.version }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Build Number",
+                      "value": "${{ needs.setup-and-validate.outputs.build_number }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Branch",
+                      "value": "${{ github.ref_name }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Build Type",
+                      "value": "${{ needs.setup-and-validate.outputs.build_type }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Android Build",
+                      "value": "${{ needs.build-android.result == 'success' && '✅ Success' || needs.build-android.result == 'skipped' && '⏭️ Skipped' || '❌ Failed' }}",
+                      "short": true
+                    },
+                    {
+                      "title": "iOS Build",
+                      "value": "${{ needs.build-ios.result == 'success' && '✅ Success' || needs.build-ios.result == 'skipped' && '⏭️ Skipped' || '❌ Failed' }}",
+                      "short": true
+                    }
+                  ],
+                  "actions": [
+                    {
+                      "type": "button",
+                      "text": "📱 View Builds",
+                      "url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                    }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

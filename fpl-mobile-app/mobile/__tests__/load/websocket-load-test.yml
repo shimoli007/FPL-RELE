@@ -1,0 +1,362 @@
+config:
+  target: 'ws://localhost:3001'
+  phases:
+    # Initial connection phase
+    - duration: 60
+      arrivalRate: 10
+      name: "WebSocket connection ramp-up"
+    
+    # Sustained connections
+    - duration: 300
+      arrivalRate: 50
+      name: "Sustained WebSocket load"
+    
+    # Peak connections
+    - duration: 120
+      arrivalRate: 50
+      rampTo: 100
+      name: "Peak WebSocket connections"
+
+  # WebSocket specific configuration
+  ws:
+    # Connection timeout
+    connectTimeout: 10000
+    # Subprotocols to negotiate
+    subprotocols: ['fpl-realtime']
+    # Headers to send during handshake
+    headers:
+      'User-Agent': 'Artillery WebSocket Load Test'
+      'Origin': 'http://localhost:3000'
+
+  # Performance thresholds for WebSocket
+  ensure:
+    thresholds:
+      - ws.connection_time.p95: 1000   # 95% of connections within 1s
+      - ws.connection_time.p99: 3000   # 99% of connections within 3s
+      - ws.message.send_rate: 100      # At least 100 messages/sec
+      - ws.errors: 5                   # Less than 5% error rate
+
+  # Test data
+  variables:
+    authTokens:
+      - "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test1"
+      - "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test2" 
+      - "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test3"
+      - "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test4"
+      - "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test5"
+
+  processor: "./websocket-load-functions.js"
+
+scenarios:
+  # Basic WebSocket Connection Test
+  - name: "WebSocket Basic Connection"
+    weight: 30
+    engine: ws
+    flow:
+      # Connect with authentication
+      - connect:
+          url: "/ws?token={{ $randomFromArray(authTokens) }}"
+          name: "WebSocket Connect"
+          
+      # Send initial subscription message
+      - send:
+          data: |
+            {
+              "type": "subscribe",
+              "data": {
+                "events": ["gameweek_update", "price_changes"]
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Initial Subscription"
+          
+      # Wait for acknowledgment
+      - think: 2
+      
+      # Send ping message
+      - send:
+          data: |
+            {
+              "type": "ping",
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Ping Message"
+          
+      # Keep connection alive for realistic duration
+      - think: 30
+      
+      # Unsubscribe from some events
+      - send:
+          data: |
+            {
+              "type": "unsubscribe", 
+              "data": {
+                "events": ["price_changes"]
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Partial Unsubscribe"
+          
+      - think: 10
+
+  # FPL Live Updates Simulation
+  - name: "FPL Live Updates"
+    weight: 40
+    engine: ws
+    flow:
+      - connect:
+          url: "/ws?token={{ $randomFromArray(authTokens) }}"
+          name: "Connect for Live Updates"
+          
+      # Subscribe to FPL live data
+      - send:
+          data: |
+            {
+              "type": "subscribe",
+              "data": {
+                "events": [
+                  "gameweek_update",
+                  "live_scores", 
+                  "price_changes",
+                  "deadline_alert",
+                  "ownership_update"
+                ]
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "FPL Subscription"
+          
+      # Join gameweek room
+      - send:
+          data: |
+            {
+              "type": "join_room",
+              "data": {
+                "room": "gameweek_{{ $randomInt(1, 38) }}"
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Join Gameweek Room"
+          
+      # Simulate active user behavior during live gameweek
+      - loop:
+          - send:
+              data: |
+                {
+                  "type": "get_live_scores",
+                  "data": {
+                    "gameweek": {{ $randomInt(1, 38) }}
+                  },
+                  "timestamp": "{{ $timestamp }}"
+                }
+              name: "Request Live Scores"
+              
+          - think: 15
+          
+          - send:
+              data: |
+                {
+                  "type": "player_details",
+                  "data": {
+                    "player_id": {{ $randomInt(1, 600) }}
+                  },
+                  "timestamp": "{{ $timestamp }}"
+                }
+              name: "Player Details Request"
+              
+          - think: 20
+        count: 10
+
+  # League Management via WebSocket
+  - name: "League WebSocket Operations"
+    weight: 20
+    engine: ws
+    flow:
+      - connect:
+          url: "/ws?token={{ $randomFromArray(authTokens) }}"
+          name: "Connect for League"
+          
+      # Subscribe to league updates
+      - send:
+          data: |
+            {
+              "type": "subscribe",
+              "data": {
+                "events": ["league_update", "standings_update", "promotion_relegation"]
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "League Subscription"
+          
+      # Join specific league room
+      - send:
+          data: |
+            {
+              "type": "join_room", 
+              "data": {
+                "room": "league_{{ $randomInt(1, 1000) }}"
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Join League Room"
+          
+      # Request current standings
+      - send:
+          data: |
+            {
+              "type": "get_standings",
+              "data": {
+                "league_id": "{{ $randomInt(1, 1000) }}",
+                "division": {{ $randomInt(1, 10) }}
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Get Standings"
+          
+      - think: 45
+      
+      # Leave league room
+      - send:
+          data: |
+            {
+              "type": "leave_room",
+              "data": {
+                "room": "league_{{ $randomInt(1, 1000) }}"
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Leave League Room"
+
+  # High-Frequency Trading Simulation (AI Recommendations)
+  - name: "AI Recommendation Updates"
+    weight: 15
+    engine: ws
+    flow:
+      - connect:
+          url: "/ws?token={{ $randomFromArray(authTokens) }}"
+          name: "Connect for AI Updates"
+          
+      # Subscribe to AI recommendation events
+      - send:
+          data: |
+            {
+              "type": "subscribe",
+              "data": {
+                "events": ["ai_recommendation", "price_prediction", "transfer_suggestion"]
+              },
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "AI Subscription"
+          
+      # Request personalized recommendations
+      - loop:
+          - send:
+              data: |
+                {
+                  "type": "get_recommendations",
+                  "data": {
+                    "position": "{{ $randomFromList(['GKP', 'DEF', 'MID', 'FWD']) }}",
+                    "price_range": [{{ $randomFloat(4.0, 15.0) }}, {{ $randomFloat(4.0, 15.0) }}],
+                    "include_differentials": true
+                  },
+                  "timestamp": "{{ $timestamp }}"
+                }
+              name: "Get AI Recommendations"
+              
+          - think: 10
+          
+          - send:
+              data: |
+                {
+                  "type": "price_prediction",
+                  "data": {
+                    "player_ids": [{{ $randomInt(1, 600) }}, {{ $randomInt(1, 600) }}, {{ $randomInt(1, 600) }}]
+                  },
+                  "timestamp": "{{ $timestamp }}"
+                }
+              name: "Price Predictions"
+              
+          - think: 25
+        count: 8
+
+  # Connection Resilience Test
+  - name: "Connection Resilience"
+    weight: 10
+    engine: ws
+    flow:
+      - connect:
+          url: "/ws?token={{ $randomFromArray(authTokens) }}"
+          name: "Resilience Test Connect"
+          
+      # Send normal messages
+      - send:
+          data: |
+            {
+              "type": "subscribe",
+              "data": {
+                "events": ["gameweek_update"]
+              }
+            }
+          name: "Normal Message"
+          
+      # Send malformed message (should be handled gracefully)
+      - send:
+          data: "invalid json message"
+          name: "Malformed Message"
+          
+      - think: 5
+      
+      # Send empty message
+      - send:
+          data: ""
+          name: "Empty Message"
+          
+      - think: 5
+      
+      # Send very large message
+      - send:
+          data: |
+            {
+              "type": "large_data_test",
+              "data": {
+                "large_array": {{ $repeat(1000, '"x"') }}
+              }
+            }
+          name: "Large Message"
+          
+      # Continue with normal messages to test recovery
+      - send:
+          data: |
+            {
+              "type": "ping",
+              "timestamp": "{{ $timestamp }}"
+            }
+          name: "Recovery Test"
+          
+      - think: 30
+
+  # Burst Traffic Simulation
+  - name: "Burst Traffic"
+    weight: 5
+    engine: ws
+    flow:
+      - connect:
+          url: "/ws?token={{ $randomFromArray(authTokens) }}"
+          name: "Burst Connect"
+          
+      # Simulate burst of messages (like during goal scored event)
+      - loop:
+          - send:
+              data: |
+                {
+                  "type": "live_event_request",
+                  "data": {
+                    "event_type": "goal",
+                    "fixture_id": {{ $randomInt(1, 100) }}
+                  },
+                  "timestamp": "{{ $timestamp }}"
+                }
+              name: "Burst Message {{ $loopCount }}"
+        count: 20
+        
+      - think: 60

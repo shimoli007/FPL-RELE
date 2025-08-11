@@ -1,0 +1,442 @@
+name: Maintenance & Monitoring
+
+on:
+  schedule:
+    # Run daily at 2 AM UTC
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      run_full_suite:
+        description: 'Run full test suite'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  # Dependency audit and updates
+  dependency-check:
+    name: Dependency Security Audit
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        component: [backend, mobile, python-ml-service]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (for Node.js projects)
+        if: matrix.component != 'python-ml-service'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Setup Python (for Python projects)
+        if: matrix.component == 'python-ml-service'
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Audit npm dependencies
+        if: matrix.component != 'python-ml-service'
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: |
+          npm audit --audit-level moderate --json > audit-results.json || true
+          npm audit --audit-level moderate
+
+      - name: Check Python dependencies
+        if: matrix.component == 'python-ml-service'
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: |
+          pip install safety
+          safety check --json > safety-results.json || true
+          safety check
+
+      - name: Upload audit results
+        uses: actions/upload-artifact@v3
+        with:
+          name: audit-results-${{ matrix.component }}
+          path: |
+            fpl-mobile-app/${{ matrix.component }}/audit-results.json
+            fpl-mobile-app/${{ matrix.component }}/safety-results.json
+
+  # Database health checks
+  database-health:
+    name: Database Health Check
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: fpl_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/backend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/backend
+        run: npm ci
+
+      - name: Run migration tests
+        working-directory: fpl-mobile-app/backend
+        run: npm test tests/unit/database/migration.test.js
+        env:
+          TEST_DB_HOST: localhost
+          TEST_DB_PORT: 5432
+          TEST_DB_NAME: fpl_test
+          TEST_DB_USER: test_user
+          TEST_DB_PASSWORD: test_password
+
+      - name: Test database performance
+        working-directory: fpl-mobile-app/backend
+        run: |
+          cat << 'EOF' > db-performance-test.js
+          const { Pool } = require('pg');
+          
+          async function testPerformance() {
+            const pool = new Pool({
+              host: 'localhost',
+              port: 5432,
+              database: 'fpl_test',
+              user: 'test_user',
+              password: 'test_password',
+            });
+            
+            try {
+              // Run migrations first
+              const fs = require('fs');
+              const path = require('path');
+              const migrationsDir = path.join(__dirname, 'src/database/migrations');
+              const files = fs.readdirSync(migrationsDir).sort();
+              
+              for (const file of files) {
+                const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+                await pool.query(sql);
+              }
+              
+              // Performance tests
+              const start = Date.now();
+              
+              // Test 1: Bulk insert performance
+              await pool.query('BEGIN');
+              for (let i = 0; i < 1000; i++) {
+                await pool.query(
+                  'INSERT INTO users (email, username, password_hash) VALUES ($1, $2, $3)',
+                  [`perf${i}@test.com`, `perfuser${i}`, 'hash']
+                );
+              }
+              await pool.query('COMMIT');
+              
+              const insertTime = Date.now() - start;
+              console.log(`Bulk insert (1000 records): ${insertTime}ms`);
+              
+              // Test 2: Query performance
+              const queryStart = Date.now();
+              await pool.query('SELECT * FROM users WHERE email LIKE $1', ['perf%']);
+              const queryTime = Date.now() - queryStart;
+              console.log(`Query performance: ${queryTime}ms`);
+              
+              // Test 3: Index usage
+              const explainResult = await pool.query('EXPLAIN ANALYZE SELECT * FROM users WHERE email = $1', ['perf500@test.com']);
+              console.log('Query plan:', explainResult.rows);
+              
+              // Thresholds
+              if (insertTime > 10000) throw new Error('Insert performance degraded');
+              if (queryTime > 1000) throw new Error('Query performance degraded');
+              
+              console.log('Database performance tests passed');
+            } finally {
+              await pool.end();
+            }
+          }
+          
+          testPerformance().catch(console.error);
+          EOF
+          
+          node db-performance-test.js
+
+  # Load test health check
+  load-test-health:
+    name: Load Test Health Check
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password  
+          POSTGRES_DB: fpl_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install Artillery
+        run: npm install -g artillery@latest
+
+      - name: Install backend dependencies
+        working-directory: fpl-mobile-app/backend
+        run: npm ci
+
+      - name: Setup database
+        working-directory: fpl-mobile-app/backend
+        run: npm run migrate
+        env:
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: fpl_test
+          DB_USER: test_user
+          DB_PASSWORD: test_password
+
+      - name: Start server
+        working-directory: fpl-mobile-app/backend
+        run: |
+          npm start &
+          sleep 10
+        env:
+          NODE_ENV: test
+          PORT: 5000
+
+      - name: Run basic load test
+        working-directory: fpl-mobile-app/mobile/__tests__/load
+        run: |
+          # Create a minimal load test for health check
+          cat << 'EOF' > health-load-test.yml
+          config:
+            target: 'http://localhost:5000'
+            phases:
+              - duration: 30
+                arrivalRate: 5
+            ensure:
+              thresholds:
+                - http.response_time.p95: 3000
+                - http.codes.200: 90
+
+          scenarios:
+            - name: "Health Check Load"
+              flow:
+                - get:
+                    url: "/health"
+                    expect:
+                      - statusCode: 200
+          EOF
+          
+          artillery run health-load-test.yml --output health-report.json
+
+      - name: Analyze results
+        working-directory: fpl-mobile-app/mobile/__tests__/load
+        run: |
+          if [ -f health-report.json ]; then
+            node -e "
+              const fs = require('fs');
+              const report = JSON.parse(fs.readFileSync('health-report.json', 'utf8'));
+              const aggregate = report.aggregate;
+              
+              console.log('Load test results:');
+              console.log('Requests per second:', aggregate.rps?.mean || 'N/A');
+              console.log('Response time p95:', aggregate.latency?.p95 || 'N/A');
+              console.log('Success rate:', (aggregate.codes?.[200] || 0) / (aggregate.requestsCompleted || 1) * 100 + '%');
+              
+              // Alert if performance degrades
+              if (aggregate.latency?.p95 > 3000) {
+                throw new Error('Response time degraded beyond threshold');
+              }
+              
+              if ((aggregate.codes?.[200] || 0) / (aggregate.requestsCompleted || 1) < 0.9) {
+                throw new Error('Success rate below threshold');
+              }
+            "
+          fi
+
+  # Code coverage trending
+  coverage-trend:
+    name: Coverage Trend Analysis
+    runs-on: ubuntu-latest
+    if: github.event.inputs.run_full_suite == 'true' || github.event.schedule
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: fpl_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install backend dependencies
+        working-directory: fpl-mobile-app/backend
+        run: npm ci
+
+      - name: Install mobile dependencies
+        working-directory: fpl-mobile-app/mobile
+        run: npm ci
+
+      - name: Run backend tests with coverage
+        working-directory: fpl-mobile-app/backend
+        run: npm run test -- --coverage
+        env:
+          TEST_DB_HOST: localhost
+          TEST_DB_PORT: 5432
+          TEST_DB_NAME: fpl_test
+          TEST_DB_USER: test_user
+          TEST_DB_PASSWORD: test_password
+
+      - name: Run mobile tests with coverage
+        working-directory: fpl-mobile-app/mobile
+        run: npm run test:coverage -- --watchAll=false
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: |
+            fpl-mobile-app/backend/coverage/lcov.info,
+            fpl-mobile-app/mobile/coverage/lcov.info
+          flags: maintenance
+          name: maintenance-coverage
+
+      - name: Generate coverage report
+        run: |
+          echo "## Coverage Report - $(date)" >> coverage-report.md
+          echo "### Backend Coverage" >> coverage-report.md
+          echo '```' >> coverage-report.md
+          cat fpl-mobile-app/backend/coverage/lcov-report/index.html | grep -A 5 -B 5 "Functions.*%" || echo "Coverage data not available" >> coverage-report.md
+          echo '```' >> coverage-report.md
+          echo "### Mobile Coverage" >> coverage-report.md
+          echo '```' >> coverage-report.md  
+          cat fpl-mobile-app/mobile/coverage/lcov-report/index.html | grep -A 5 -B 5 "Functions.*%" || echo "Coverage data not available" >> coverage-report.md
+          echo '```' >> coverage-report.md
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v3
+        with:
+          name: coverage-report
+          path: coverage-report.md
+
+  # Cleanup old test data and artifacts
+  cleanup:
+    name: Cleanup
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Clean up old workflow runs
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const { data: runs } = await github.rest.actions.listWorkflowRuns({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'maintenance.yml',
+              per_page: 100
+            });
+            
+            const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // 30 days ago
+            
+            for (const run of runs.workflow_runs) {
+              if (new Date(run.created_at) < cutoff && run.status === 'completed') {
+                await github.rest.actions.deleteWorkflowRun({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  run_id: run.id
+                });
+                console.log(`Deleted old workflow run: ${run.id}`);
+              }
+            }
+
+  # Send maintenance report
+  report:
+    name: Send Maintenance Report
+    runs-on: ubuntu-latest
+    needs: [dependency-check, database-health, load-test-health, coverage-trend, cleanup]
+    if: always()
+
+    steps:
+      - name: Create maintenance report
+        run: |
+          echo "# Daily Maintenance Report - $(date)" > maintenance-report.md
+          echo "" >> maintenance-report.md
+          echo "## Job Status" >> maintenance-report.md
+          echo "- Dependency Check: ${{ needs.dependency-check.result }}" >> maintenance-report.md
+          echo "- Database Health: ${{ needs.database-health.result }}" >> maintenance-report.md  
+          echo "- Load Test Health: ${{ needs.load-test-health.result }}" >> maintenance-report.md
+          echo "- Coverage Trend: ${{ needs.coverage-trend.result }}" >> maintenance-report.md
+          echo "- Cleanup: ${{ needs.cleanup.result }}" >> maintenance-report.md
+          echo "" >> maintenance-report.md
+          
+          # Add recommendations
+          echo "## Recommendations" >> maintenance-report.md
+          if [[ "${{ needs.dependency-check.result }}" == "failure" ]]; then
+            echo "- ⚠️ Review dependency security issues" >> maintenance-report.md
+          fi
+          if [[ "${{ needs.database-health.result }}" == "failure" ]]; then
+            echo "- ⚠️ Database performance issues detected" >> maintenance-report.md
+          fi
+          if [[ "${{ needs.load-test-health.result }}" == "failure" ]]; then
+            echo "- ⚠️ Load test performance degraded" >> maintenance-report.md
+          fi
+
+      - name: Notify team
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          channel: '#fpl-maintenance'
+          custom_payload: |
+            {
+              text: "Daily maintenance report completed",
+              attachments: [{
+                color: "${{ contains(needs.*.result, 'failure') && 'danger' || 'good' }}",
+                fields: [{
+                  title: "Maintenance Status",
+                  value: "${{ contains(needs.*.result, 'failure') && '⚠️ Issues detected' || '✅ All checks passed' }}",
+                  short: false
+                }]
+              }]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

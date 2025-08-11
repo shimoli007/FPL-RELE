@@ -1,0 +1,813 @@
+version: '3.8'
+
+x-logging: &logging
+  driver: fluentd
+  options:
+    fluentd-address: localhost:24224
+    tag: "{{.ImageName}}/{{.Name}}/{{.ID}}"
+    fluentd-async-connect: "true"
+
+x-resource-limits: &resource-limits
+  deploy:
+    resources:
+      limits:
+        cpus: '2.0'
+        memory: 2G
+      reservations:
+        cpus: '0.5'
+        memory: 512M
+
+x-restart-policy: &restart-policy
+  restart: unless-stopped
+
+x-security-opts: &security-opts
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  read_only: true
+
+services:
+  # PostgreSQL Primary Database
+  postgres-primary:
+    image: postgres:15.5-alpine
+    container_name: fpl-postgres-primary
+    <<: *restart-policy
+    environment:
+      POSTGRES_DB_FILE: /run/secrets/db_name
+      POSTGRES_USER_FILE: /run/secrets/db_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+      POSTGRES_MAX_CONNECTIONS: 200
+      POSTGRES_SHARED_BUFFERS: 256MB
+      POSTGRES_EFFECTIVE_CACHE_SIZE: 1GB
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data_prod:/var/lib/postgresql/data
+      - postgres_logs_prod:/var/log/postgresql
+      - /tmp/postgres:/tmp
+      - ./infrastructure/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./infrastructure/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    networks:
+      - database-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+    <<: *security-opts
+    deploy:
+      resources:
+        limits:
+          cpus: '4.0'
+          memory: 4G
+        reservations:
+          cpus: '1.0'
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $(cat /run/secrets/db_user) -d $(cat /run/secrets/db_name)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging: *logging
+
+  # PostgreSQL Read Replica
+  postgres-replica:
+    image: postgres:15.5-alpine
+    container_name: fpl-postgres-replica
+    <<: *restart-policy
+    environment:
+      POSTGRES_PRIMARY_HOST: postgres-primary
+      POSTGRES_PRIMARY_PORT: 5432
+      POSTGRES_USER_FILE: /run/secrets/db_user
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_DB_FILE: /run/secrets/db_name
+      PGUSER: postgres
+    volumes:
+      - postgres_replica_data_prod:/var/lib/postgresql/data
+      - ./infrastructure/postgres/setup-replica.sh:/docker-entrypoint-initdb.d/setup-replica.sh:ro
+    networks:
+      - database-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    <<: *security-opts
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $(cat /run/secrets/db_user) -d $(cat /run/secrets/db_name)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging: *logging
+
+  # Redis Cluster Master
+  redis-master:
+    image: redis:7.2.3-alpine
+    container_name: fpl-redis-master
+    <<: *restart-policy
+    command: >
+      redis-server 
+      --requirepass $(cat /run/secrets/redis_password)
+      --appendonly yes
+      --maxmemory 1gb
+      --maxmemory-policy allkeys-lru
+      --save 60 1000
+      --tcp-keepalive 300
+      --timeout 300
+    volumes:
+      - redis_data_prod:/data
+      - /tmp/redis:/tmp
+    networks:
+      - cache-network
+    secrets:
+      - redis_password
+    <<: *security-opts
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.2'
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "$(cat /run/secrets/redis_password)", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+
+  # Redis Replica
+  redis-replica:
+    image: redis:7.2.3-alpine
+    container_name: fpl-redis-replica
+    <<: *restart-policy
+    command: >
+      redis-server
+      --replicaof redis-master 6379
+      --requirepass $(cat /run/secrets/redis_password)
+      --masterauth $(cat /run/secrets/redis_password)
+      --appendonly yes
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_replica_data_prod:/data
+    networks:
+      - cache-network
+    secrets:
+      - redis_password
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    <<: *security-opts
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    healthcheck:
+      test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "$(cat /run/secrets/redis_password)", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging: *logging
+
+  # Backend API Service (Multiple Instances)
+  backend-1:
+    image: ${REGISTRY_URL}/fpl-backend:${IMAGE_TAG:-latest}
+    container_name: fpl-backend-1
+    <<: *restart-policy
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DB_HOST: postgres-primary
+      DB_READ_HOST: postgres-replica
+      DB_PORT: 5432
+      REDIS_HOST: redis-master
+      REDIS_REPLICA_HOST: redis-replica
+      REDIS_PORT: 6379
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      API_RATE_LIMIT: 100
+      LOG_LEVEL: info
+      CORS_ORIGIN_FILE: /run/secrets/cors_origins
+      CLUSTER_MODE: 'true'
+      INSTANCE_ID: 'backend-1'
+    volumes:
+      - /tmp/backend-1:/tmp
+    tmpfs:
+      - /app/logs:exec,nodev,nosuid,size=100m
+    networks:
+      - app-network
+      - database-network
+      - cache-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+      - redis_password
+      - jwt_secret
+      - cors_origins
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    <<: *security-opts
+    <<: *resource-limits
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging: *logging
+
+  backend-2:
+    image: ${REGISTRY_URL}/fpl-backend:${IMAGE_TAG:-latest}
+    container_name: fpl-backend-2
+    <<: *restart-policy
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DB_HOST: postgres-primary
+      DB_READ_HOST: postgres-replica
+      DB_PORT: 5432
+      REDIS_HOST: redis-master
+      REDIS_REPLICA_HOST: redis-replica
+      REDIS_PORT: 6379
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      API_RATE_LIMIT: 100
+      LOG_LEVEL: info
+      CORS_ORIGIN_FILE: /run/secrets/cors_origins
+      CLUSTER_MODE: 'true'
+      INSTANCE_ID: 'backend-2'
+    volumes:
+      - /tmp/backend-2:/tmp
+    tmpfs:
+      - /app/logs:exec,nodev,nosuid,size=100m
+    networks:
+      - app-network
+      - database-network
+      - cache-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+      - redis_password
+      - jwt_secret
+      - cors_origins
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    <<: *security-opts
+    <<: *resource-limits
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging: *logging
+
+  # Python ML Service (Multiple Instances)
+  ml-service-1:
+    image: ${REGISTRY_URL}/fpl-ml-service:${IMAGE_TAG:-latest}
+    container_name: fpl-ml-service-1
+    <<: *restart-policy
+    environment:
+      PYTHONUNBUFFERED: 1
+      PYTHONDONTWRITEBYTECODE: 1
+      ENV: production
+      PORT: 8001
+      DB_HOST: postgres-replica
+      DB_PORT: 5432
+      REDIS_HOST: redis-master
+      REDIS_PORT: 6379
+      LOG_LEVEL: INFO
+      MODEL_UPDATE_INTERVAL: 3600
+      WORKER_CONNECTIONS: 1000
+      INSTANCE_ID: 'ml-service-1'
+    volumes:
+      - ml_models_prod:/app/data/models:ro
+      - ml_cache_prod:/app/data/cache
+      - /tmp/ml-service-1:/tmp
+    tmpfs:
+      - /app/logs:exec,nodev,nosuid,size=100m
+    networks:
+      - app-network
+      - database-network
+      - cache-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+      - redis_password
+    depends_on:
+      postgres-replica:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    <<: *security-opts
+    <<: *resource-limits
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+
+  ml-service-2:
+    image: ${REGISTRY_URL}/fpl-ml-service:${IMAGE_TAG:-latest}
+    container_name: fpl-ml-service-2
+    <<: *restart-policy
+    environment:
+      PYTHONUNBUFFERED: 1
+      PYTHONDONTWRITEBYTECODE: 1
+      ENV: production
+      PORT: 8001
+      DB_HOST: postgres-replica
+      DB_PORT: 5432
+      REDIS_HOST: redis-master
+      REDIS_PORT: 6379
+      LOG_LEVEL: INFO
+      MODEL_UPDATE_INTERVAL: 3600
+      WORKER_CONNECTIONS: 1000
+      INSTANCE_ID: 'ml-service-2'
+    volumes:
+      - ml_models_prod:/app/data/models:ro
+      - ml_cache_prod:/app/data/cache
+      - /tmp/ml-service-2:/tmp
+    tmpfs:
+      - /app/logs:exec,nodev,nosuid,size=100m
+    networks:
+      - app-network
+      - database-network
+      - cache-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+      - redis_password
+    depends_on:
+      postgres-replica:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    <<: *security-opts
+    <<: *resource-limits
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+
+  # WebSocket Service (Clustered)
+  websocket-1:
+    image: ${REGISTRY_URL}/fpl-backend:${IMAGE_TAG:-latest}
+    container_name: fpl-websocket-1
+    <<: *restart-policy
+    command: ["dumb-init", "node", "src/services/websocket-service.js"]
+    environment:
+      NODE_ENV: production
+      WS_PORT: 3001
+      DB_HOST: postgres-primary
+      DB_PORT: 5432
+      REDIS_HOST: redis-master
+      REDIS_PORT: 6379
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      LOG_LEVEL: info
+      CLUSTER_MODE: 'true'
+      INSTANCE_ID: 'websocket-1'
+    volumes:
+      - /tmp/websocket-1:/tmp
+    tmpfs:
+      - /app/logs:exec,nodev,nosuid,size=100m
+    networks:
+      - app-network
+      - database-network
+      - cache-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+      - redis_password
+      - jwt_secret
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    <<: *security-opts
+    <<: *resource-limits
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging: *logging
+
+  websocket-2:
+    image: ${REGISTRY_URL}/fpl-backend:${IMAGE_TAG:-latest}
+    container_name: fpl-websocket-2
+    <<: *restart-policy
+    command: ["dumb-init", "node", "src/services/websocket-service.js"]
+    environment:
+      NODE_ENV: production
+      WS_PORT: 3001
+      DB_HOST: postgres-primary
+      DB_PORT: 5432
+      REDIS_HOST: redis-master
+      REDIS_PORT: 6379
+      JWT_SECRET_FILE: /run/secrets/jwt_secret
+      LOG_LEVEL: info
+      CLUSTER_MODE: 'true'
+      INSTANCE_ID: 'websocket-2'
+    volumes:
+      - /tmp/websocket-2:/tmp
+    tmpfs:
+      - /app/logs:exec,nodev,nosuid,size=100m
+    networks:
+      - app-network
+      - database-network
+      - cache-network
+    secrets:
+      - db_name
+      - db_user
+      - db_password
+      - redis_password
+      - jwt_secret
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    <<: *security-opts
+    <<: *resource-limits
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging: *logging
+
+  # NGINX Load Balancer and Reverse Proxy
+  nginx:
+    image: ${REGISTRY_URL}/fpl-nginx:${IMAGE_TAG:-latest}
+    container_name: fpl-nginx-prod
+    <<: *restart-policy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infrastructure/nginx/conf.d/prod:/etc/nginx/conf.d:ro
+      - ./infrastructure/ssl:/etc/nginx/ssl:ro
+      - nginx_cache_prod:/var/cache/nginx
+      - nginx_logs_prod:/var/log/nginx
+    networks:
+      - app-network
+      - monitoring-network
+    depends_on:
+      - backend-1
+      - backend-2
+      - ml-service-1
+      - ml-service-2
+      - websocket-1
+      - websocket-2
+    cap_add:
+      - NET_BIND_SERVICE
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.2'
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "curl", "-f", "-k", "https://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+
+  # Log Aggregation Service
+  fluent-bit:
+    image: fluent/fluent-bit:2.2.2
+    container_name: fpl-fluent-bit-prod
+    <<: *restart-policy
+    ports:
+      - "127.0.0.1:24224:24224"
+    volumes:
+      - ./infrastructure/fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./infrastructure/fluent-bit/parsers.conf:/fluent-bit/etc/parsers.conf:ro
+      - postgres_logs_prod:/logs/postgres:ro
+      - nginx_logs_prod:/logs/nginx:ro
+    networks:
+      - monitoring-network
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+
+  # Monitoring with Prometheus
+  prometheus:
+    image: prom/prometheus:v2.48.1
+    container_name: fpl-prometheus-prod
+    <<: *restart-policy
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=30d'
+      - '--storage.tsdb.retention.size=10GB'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--web.enable-lifecycle'
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data_prod:/prometheus
+    networks:
+      - monitoring-network
+      - app-network
+    <<: *security-opts
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2G
+        reservations:
+          cpus: '0.2'
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Metrics Visualization
+  grafana:
+    image: grafana/grafana:10.2.3
+    container_name: fpl-grafana-prod
+    <<: *restart-policy
+    environment:
+      GF_SECURITY_ADMIN_USER__FILE: /run/secrets/grafana_user
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_SECURITY_SECRET_KEY__FILE: /run/secrets/grafana_secret_key
+      GF_DATABASE_TYPE: postgres
+      GF_DATABASE_HOST: postgres-primary:5432
+      GF_DATABASE_NAME_FILE: /run/secrets/grafana_db_name
+      GF_DATABASE_USER_FILE: /run/secrets/grafana_db_user
+      GF_DATABASE_PASSWORD_FILE: /run/secrets/grafana_db_password
+      GF_SESSION_PROVIDER: redis
+      GF_SESSION_PROVIDER_CONFIG: addr=redis-master:6379,pool_size=100
+      GF_SECURITY_DISABLE_GRAVATAR: 'true'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+      GF_INSTALL_PLUGINS: grafana-clock-panel,grafana-simple-json-datasource,grafana-worldmap-panel
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - grafana_data_prod:/var/lib/grafana
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - monitoring-network
+      - database-network
+      - cache-network
+    secrets:
+      - grafana_user
+      - grafana_password
+      - grafana_secret_key
+      - grafana_db_name
+      - grafana_db_user
+      - grafana_db_password
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+      prometheus:
+        condition: service_healthy
+    <<: *security-opts
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.2'
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+
+  # Alert Manager
+  alertmanager:
+    image: prom/alertmanager:v0.26.0
+    container_name: fpl-alertmanager-prod
+    <<: *restart-policy
+    ports:
+      - "127.0.0.1:9093:9093"
+    volumes:
+      - ./infrastructure/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data_prod:/alertmanager
+    networks:
+      - monitoring-network
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+      - '--web.external-url=http://localhost:9093'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+
+networks:
+  app-network:
+    name: fpl-app-network-prod
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.21.0.0/16
+    driver_opts:
+      com.docker.network.bridge.name: fpl-app-br0
+
+  database-network:
+    name: fpl-database-network-prod
+    driver: bridge
+    internal: true
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.22.0.0/16
+
+  cache-network:
+    name: fpl-cache-network-prod
+    driver: bridge
+    internal: true
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.23.0.0/16
+
+  monitoring-network:
+    name: fpl-monitoring-network-prod
+    driver: bridge
+    internal: true
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.24.0.0/16
+
+volumes:
+  postgres_data_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/postgres
+  
+  postgres_replica_data_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/postgres-replica
+  
+  postgres_logs_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/logs/postgres
+      
+  redis_data_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/redis
+      
+  redis_replica_data_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/redis-replica
+      
+  ml_models_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/ml-models
+      
+  ml_cache_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/ml-cache
+      
+  nginx_cache_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/cache/nginx
+      
+  nginx_logs_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/logs/nginx
+      
+  prometheus_data_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/prometheus
+      
+  grafana_data_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/grafana
+      
+  alertmanager_data_prod:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /opt/fpl/data/alertmanager
+
+secrets:
+  db_name:
+    external: true
+  db_user:
+    external: true
+  db_password:
+    external: true
+  redis_password:
+    external: true
+  jwt_secret:
+    external: true
+  cors_origins:
+    external: true
+  grafana_user:
+    external: true
+  grafana_password:
+    external: true
+  grafana_secret_key:
+    external: true
+  grafana_db_name:
+    external: true
+  grafana_db_user:
+    external: true
+  grafana_db_password:
+    external: true

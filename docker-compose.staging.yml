@@ -1,0 +1,457 @@
+version: '3.8'
+
+name: fpl-staging
+
+networks:
+  fpl-staging-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+  database-network:
+    driver: bridge
+    internal: true
+  cache-network:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres-staging-data:
+    driver: local
+  postgres-staging-replica-data:
+    driver: local
+  redis-staging-data:
+    driver: local
+  redis-staging-replica-data:
+    driver: local
+  ml-models-staging:
+    driver: local
+  prometheus-staging-data:
+    driver: local
+  grafana-staging-data:
+    driver: local
+  nginx-staging-cache:
+    driver: local
+
+services:
+  # PostgreSQL Primary Database
+  postgres-primary:
+    image: postgres:15-alpine
+    container_name: fpl-postgres-primary-staging
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fpl_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: fpl_staging
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+    volumes:
+      - postgres-staging-data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./infrastructure/postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./fpl-mobile-app/backend/src/database/migrations:/docker-entrypoint-initdb.d:ro
+    networks:
+      - database-network
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fpl_user -d fpl_staging"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # PostgreSQL Replica Database
+  postgres-replica:
+    image: postgres:15-alpine
+    container_name: fpl-postgres-replica-staging
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: fpl_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: fpl_staging
+      PGUSER: fpl_user
+    volumes:
+      - postgres-staging-replica-data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/recovery.conf:/var/lib/postgresql/data/recovery.conf:ro
+    networks:
+      - database-network
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fpl_user -d fpl_staging"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+
+  # Redis Master
+  redis-master:
+    image: redis:7-alpine
+    container_name: fpl-redis-master-staging
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-staging-data:/data
+    networks:
+      - cache-network
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+
+  # Redis Replica
+  redis-replica:
+    image: redis:7-alpine
+    container_name: fpl-redis-replica-staging
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD} --replicaof redis-master 6379 --masterauth ${REDIS_PASSWORD}
+    volumes:
+      - redis-staging-replica-data:/data
+    networks:
+      - cache-network
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+
+  # Backend API Service
+  backend:
+    image: ${REGISTRY_URL}/fpl-backend:${IMAGE_TAG:-staging-latest}
+    container_name: fpl-backend-staging
+    restart: unless-stopped
+    env_file:
+      - .env.staging
+    environment:
+      NODE_ENV: staging
+      PORT: 5000
+    volumes:
+      - ./logs/backend:/app/logs
+    networks:
+      - fpl-staging-network
+      - database-network
+      - cache-network
+    ports:
+      - "5000:5000"
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      redis-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # Machine Learning Service
+  ml-service:
+    image: ${REGISTRY_URL}/fpl-ml-service:${IMAGE_TAG:-staging-latest}
+    container_name: fpl-ml-service-staging
+    restart: unless-stopped
+    environment:
+      ENVIRONMENT: staging
+      API_PORT: 8001
+      MODEL_PATH: /app/models
+      REDIS_URL: redis://redis-master:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - ml-models-staging:/app/models
+      - ./logs/ml-service:/app/logs
+    networks:
+      - fpl-staging-network
+      - cache-network
+    ports:
+      - "8001:8001"
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 1G
+
+  # WebSocket Service
+  websocket:
+    image: ${REGISTRY_URL}/fpl-websocket:${IMAGE_TAG:-staging-latest}
+    container_name: fpl-websocket-staging
+    restart: unless-stopped
+    environment:
+      NODE_ENV: staging
+      PORT: 3001
+      REDIS_URL: redis://redis-master:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - ./logs/websocket:/app/logs
+    networks:
+      - fpl-staging-network
+      - cache-network
+    ports:
+      - "3001:3001"
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+
+  # NGINX Load Balancer
+  nginx:
+    image: ${REGISTRY_URL}/fpl-nginx:${IMAGE_TAG:-staging-latest}
+    container_name: fpl-nginx-staging
+    restart: unless-stopped
+    volumes:
+      - ./infrastructure/nginx/nginx.staging.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+      - nginx-staging-cache:/var/cache/nginx
+      - ./logs/nginx:/var/log/nginx
+    networks:
+      - fpl-staging-network
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - backend
+      - ml-service
+      - websocket
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+  # Prometheus Monitoring
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: fpl-prometheus-staging
+    restart: unless-stopped
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=15d'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./infrastructure/monitoring/prometheus/prometheus.staging.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infrastructure/monitoring/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus-staging-data:/prometheus
+    networks:
+      - fpl-staging-network
+    ports:
+      - "9090:9090"
+    depends_on:
+      - backend
+      - ml-service
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+
+  # Grafana Dashboard
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: fpl-grafana-staging
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_INSTALL_PLUGINS: grafana-clock-panel,grafana-simple-json-datasource
+      GF_SERVER_DOMAIN: staging.fpl-app.com
+      GF_SERVER_ROOT_URL: https://staging.fpl-app.com/grafana/
+    volumes:
+      - grafana-staging-data:/var/lib/grafana
+      - ./infrastructure/monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./infrastructure/monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    networks:
+      - fpl-staging-network
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+  # AlertManager
+  alertmanager:
+    image: prom/alertmanager:v0.25.0
+    container_name: fpl-alertmanager-staging
+    restart: unless-stopped
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    volumes:
+      - ./infrastructure/monitoring/alertmanager/alertmanager.staging.yml:/etc/alertmanager/alertmanager.yml:ro
+    networks:
+      - fpl-staging-network
+    ports:
+      - "9093:9093"
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 128M
+        reservations:
+          cpus: '0.1'
+          memory: 64M
+
+  # Fluent Bit Log Aggregation
+  fluent-bit:
+    image: fluent/fluent-bit:2.1.0
+    container_name: fpl-fluent-bit-staging
+    restart: unless-stopped
+    volumes:
+      - ./infrastructure/logging/fluent-bit.staging.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./logs:/logs:ro
+      - /var/log:/host/var/log:ro
+    networks:
+      - fpl-staging-network
+    ports:
+      - "24224:24224"
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 128M
+        reservations:
+          cpus: '0.1'
+          memory: 64M
+
+  # Node Exporter (System Metrics)
+  node-exporter:
+    image: prom/node-exporter:v1.6.0
+    container_name: fpl-node-exporter-staging
+    restart: unless-stopped
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    networks:
+      - fpl-staging-network
+    ports:
+      - "9100:9100"
+    deploy:
+      resources:
+        limits:
+          cpus: '0.1'
+          memory: 64M
+        reservations:
+          cpus: '0.05'
+          memory: 32M
+
+  # cAdvisor (Container Metrics)
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.47.0
+    container_name: fpl-cadvisor-staging
+    restart: unless-stopped
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    networks:
+      - fpl-staging-network
+    ports:
+      - "8080:8080"
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+        reservations:
+          cpus: '0.1'
+          memory: 128M

@@ -1,0 +1,57 @@
+{
+  "name": "fpl-mobile-app",
+  "version": "1.0.0",
+  "description": "Fantasy Premier League mobile app with promotion/relegation system",
+  "main": "index.js",
+  "scripts": {
+    "setup": "./scripts/setup.sh",
+    "dev": "docker-compose up",
+    "dev:backend": "cd backend && npm run dev",
+    "dev:mobile": "cd mobile && npm start",
+    "dev:ml": "cd python-ml-service && python main.py",
+    "build": "npm run build:backend && npm run build:mobile",
+    "build:backend": "cd backend && npm run build",
+    "build:mobile": "cd mobile && npm run build",
+    "test": "./scripts/test-all.sh",
+    "test:backend": "cd backend && npm test",
+    "test:mobile": "cd mobile && npm test",
+    "test:ml": "cd python-ml-service && python -m pytest",
+    "migrate": "./scripts/migrate.sh",
+    "seed": "./scripts/seed-database.sh",
+    "deploy:staging": "docker-compose -f infrastructure/docker/docker-compose.prod.yml up -d",
+    "deploy:prod": "./scripts/deploy.sh",
+    "backup": "./scripts/backup-database.sh",
+    "lint": "npm run lint:backend && npm run lint:mobile",
+    "lint:backend": "cd backend && npm run lint",
+    "lint:mobile": "cd mobile && npm run lint",
+    "format": "npm run format:backend && npm run format:mobile",
+    "format:backend": "cd backend && npm run format",
+    "format:mobile": "cd mobile && npm run format"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yourusername/fpl-mobile-app.git"
+  },
+  "keywords": [
+    "fantasy-premier-league",
+    "fpl",
+    "react-native",
+    "nodejs",
+    "express",
+    "postgresql",
+    "redis",
+    "ai",
+    "machine-learning"
+  ],
+  "author": "Your Name",
+  "license": "MIT",
+  "devDependencies": {
+    "concurrently": "^8.2.2",
+    "husky": "^8.0.3",
+    "lint-staged": "^15.2.0"
+  },
+  "workspaces": [
+    "backend",
+    "mobile"
+  ]
+}

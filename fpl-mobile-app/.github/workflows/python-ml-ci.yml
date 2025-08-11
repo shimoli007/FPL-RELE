@@ -1,0 +1,78 @@
+name: Python ML CI
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths: [ 'python-ml-service/**' ]
+  pull_request:
+    branches: [ main ]
+    paths: [ 'python-ml-service/**' ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_db
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+    
+    - name: Install dependencies
+      working-directory: python-ml-service
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Run linter
+      working-directory: python-ml-service
+      run: |
+        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+    
+    - name: Run formatter check
+      working-directory: python-ml-service
+      run: black --check .
+    
+    - name: Run import sorter check
+      working-directory: python-ml-service
+      run: isort --check-only .
+    
+    - name: Run tests
+      working-directory: python-ml-service
+      run: python -m pytest tests/ -v --cov=. --cov-report=xml
+      env:
+        DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_db
+        REDIS_URL: redis://localhost:6379
+    
+    - name: Upload coverage reports
+      uses: codecov/codecov-action@v3
+      with:
+        directory: python-ml-service
+        file: coverage.xml

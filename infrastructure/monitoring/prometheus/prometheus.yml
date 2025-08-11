@@ -1,0 +1,126 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: 'fpl-production'
+    environment: 'production'
+
+rule_files:
+  - "alert-rules.yml"
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+          - alertmanager:9093
+
+scrape_configs:
+  # FPL Application API
+  - job_name: 'fpl-api'
+    static_configs:
+      - targets: ['fpl-backend:3001']
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+    scrape_timeout: 10s
+
+  # Prometheus itself
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+    scrape_interval: 30s
+
+  # Node Exporter for system metrics
+  - job_name: 'node-exporter'
+    static_configs:
+      - targets: ['node-exporter:9100']
+    scrape_interval: 15s
+
+  # cAdvisor for container metrics
+  - job_name: 'cadvisor'
+    static_configs:
+      - targets: ['cadvisor:8080']
+    scrape_interval: 15s
+
+  # PostgreSQL Exporter
+  - job_name: 'postgres'
+    static_configs:
+      - targets: ['postgres-exporter:9187']
+    scrape_interval: 30s
+
+  # Redis Exporter
+  - job_name: 'redis'
+    static_configs:
+      - targets: ['redis-exporter:9121']
+    scrape_interval: 30s
+
+  # AlertManager
+  - job_name: 'alertmanager'
+    static_configs:
+      - targets: ['alertmanager:9093']
+    scrape_interval: 30s
+
+  # Grafana
+  - job_name: 'grafana'
+    static_configs:
+      - targets: ['grafana:3000']
+    metrics_path: '/metrics'
+    scrape_interval: 30s
+
+  # Blackbox Exporter for endpoint monitoring
+  - job_name: 'blackbox-http'
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+        - http://fpl-backend:3001/health
+        - http://fpl-backend:3001/api/v1/health
+        - https://fantasy.premierleague.com/api/bootstrap-static/
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+
+  # WebSocket monitoring (custom metrics from your app)
+  - job_name: 'fpl-websocket'
+    static_configs:
+      - targets: ['fpl-backend:3001']
+    metrics_path: '/metrics'
+    scrape_interval: 15s
+
+  # Push Gateway (if using for batch jobs)
+  - job_name: 'pushgateway'
+    static_configs:
+      - targets: ['pushgateway:9091']
+    scrape_interval: 30s
+    honor_labels: true
+
+  # Service Discovery for Docker containers
+  - job_name: 'docker-containers'
+    dockerswarm_sd_configs:
+      - host: unix:///var/run/docker.sock
+        role: tasks
+    relabel_configs:
+      - source_labels: [__meta_dockerswarm_service_label_prometheus_job]
+        target_label: job
+      - source_labels: [__meta_dockerswarm_service_label_prometheus_port]
+        target_label: __address__
+        regex: (.+)
+        replacement: ${1}:9100
+
+remote_write:
+  # Optional: Send metrics to external monitoring service
+  # - url: "https://your-remote-write-endpoint/api/v1/write"
+  #   basic_auth:
+  #     username: "your-username"
+  #     password: "your-password"
+
+remote_read:
+  # Optional: Read from external monitoring service
+  # - url: "https://your-remote-read-endpoint/api/v1/read"
+  #   basic_auth:
+  #     username: "your-username"
+  #     password: "your-password"

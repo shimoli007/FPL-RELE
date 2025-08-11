@@ -1,0 +1,737 @@
+name: Deployment Verification and Rollback
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Environment to verify (staging/production)'
+        required: true
+        type: string
+      deployment_url:
+        description: 'URL to verify'
+        required: true
+        type: string
+      image_tag:
+        description: 'Image tag that was deployed'
+        required: true
+        type: string
+      rollback_on_failure:
+        description: 'Whether to trigger rollback on verification failure'
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to verify'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      deployment_url:
+        description: 'URL to verify'
+        required: true
+        type: string
+      image_tag:
+        description: 'Image tag that was deployed'
+        required: true
+        type: string
+      rollback_on_failure:
+        description: 'Trigger rollback on failure'
+        required: false
+        default: false
+        type: boolean
+      verification_type:
+        description: 'Type of verification to run'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - quick
+          - full
+          - extended
+
+concurrency:
+  group: deployment-verification-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  ENVIRONMENT: ${{ inputs.environment }}
+  DEPLOYMENT_URL: ${{ inputs.deployment_url }}
+  IMAGE_TAG: ${{ inputs.image_tag }}
+
+jobs:
+  # Health checks and basic verification
+  health-checks:
+    name: Health Checks
+    runs-on: ubuntu-latest
+    
+    outputs:
+      health_status: ${{ steps.health.outputs.status }}
+      api_status: ${{ steps.api.outputs.status }}
+      database_status: ${{ steps.database.outputs.status }}
+      cache_status: ${{ steps.cache.outputs.status }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install verification tools
+        run: |
+          npm install -g artillery@latest
+          pip3 install requests beautifulsoup4 selenium webdriver-manager
+
+      - name: Basic health check
+        id: health
+        run: |
+          echo "🏥 Running basic health checks..."
+          
+          MAX_RETRIES=10
+          RETRY_COUNT=0
+          
+          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.DEPLOYMENT_URL }}/health" || echo "000")
+            
+            if [ "$HTTP_STATUS" = "200" ]; then
+              echo "✅ Health check passed (HTTP $HTTP_STATUS)"
+              echo "status=success" >> $GITHUB_OUTPUT
+              break
+            else
+              echo "⏳ Health check attempt $((RETRY_COUNT + 1))/$MAX_RETRIES failed (HTTP $HTTP_STATUS)"
+              RETRY_COUNT=$((RETRY_COUNT + 1))
+              sleep 10
+            fi
+          done
+          
+          if [ $RETRY_COUNT -eq $MAX_RETRIES ]; then
+            echo "❌ Health check failed after $MAX_RETRIES attempts"
+            echo "status=failure" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+      - name: API health check
+        id: api
+        run: |
+          echo "🔌 Running API health checks..."
+          
+          API_ENDPOINTS=(
+            "/api/health"
+            "/api/health/detailed"
+            "/api/fpl/bootstrap-static"
+          )
+          
+          for endpoint in "${API_ENDPOINTS[@]}"; do
+            echo "Checking endpoint: $endpoint"
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.DEPLOYMENT_URL }}$endpoint")
+            
+            if [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "404" ]; then
+              echo "✅ API endpoint $endpoint responding (HTTP $HTTP_STATUS)"
+            else
+              echo "❌ API endpoint $endpoint failed (HTTP $HTTP_STATUS)"
+              echo "status=failure" >> $GITHUB_OUTPUT
+              exit 1
+            fi
+          done
+          
+          echo "status=success" >> $GITHUB_OUTPUT
+
+      - name: Database connectivity check
+        id: database
+        run: |
+          echo "🗄️ Checking database connectivity..."
+          
+          DB_HEALTH=$(curl -s "${{ env.DEPLOYMENT_URL }}/api/health/database" | jq -r '.status' 2>/dev/null || echo "unknown")
+          
+          if [ "$DB_HEALTH" = "healthy" ] || [ "$DB_HEALTH" = "ok" ]; then
+            echo "✅ Database connectivity check passed"
+            echo "status=success" >> $GITHUB_OUTPUT
+          else
+            echo "❌ Database connectivity check failed: $DB_HEALTH"
+            echo "status=failure" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+      - name: Cache connectivity check
+        id: cache
+        run: |
+          echo "🗃️ Checking cache connectivity..."
+          
+          CACHE_HEALTH=$(curl -s "${{ env.DEPLOYMENT_URL }}/api/health/cache" | jq -r '.status' 2>/dev/null || echo "unknown")
+          
+          if [ "$CACHE_HEALTH" = "healthy" ] || [ "$CACHE_HEALTH" = "ok" ]; then
+            echo "✅ Cache connectivity check passed"
+            echo "status=success" >> $GITHUB_OUTPUT
+          else
+            echo "❌ Cache connectivity check failed: $CACHE_HEALTH"
+            echo "status=failure" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+      - name: SSL/TLS certificate check
+        run: |
+          echo "🔒 Checking SSL/TLS certificate..."
+          
+          CERT_INFO=$(echo | openssl s_client -servername $(echo "${{ env.DEPLOYMENT_URL }}" | sed 's|https://||' | sed 's|/.*||') -connect $(echo "${{ env.DEPLOYMENT_URL }}" | sed 's|https://||' | sed 's|/.*||'):443 2>/dev/null | openssl x509 -noout -dates 2>/dev/null)
+          
+          if [ -n "$CERT_INFO" ]; then
+            echo "✅ SSL certificate is valid"
+            echo "$CERT_INFO"
+            
+            # Check certificate expiry
+            EXPIRE_DATE=$(echo "$CERT_INFO" | grep "notAfter" | cut -d= -f2)
+            EXPIRE_TIMESTAMP=$(date -d "$EXPIRE_DATE" +%s)
+            CURRENT_TIMESTAMP=$(date +%s)
+            DAYS_TO_EXPIRE=$(( (EXPIRE_TIMESTAMP - CURRENT_TIMESTAMP) / 86400 ))
+            
+            if [ $DAYS_TO_EXPIRE -lt 30 ]; then
+              echo "⚠️ SSL certificate expires in $DAYS_TO_EXPIRE days"
+            else
+              echo "✅ SSL certificate expires in $DAYS_TO_EXPIRE days"
+            fi
+          else
+            echo "❌ SSL certificate check failed"
+            exit 1
+          fi
+
+  # Performance verification
+  performance-verification:
+    name: Performance Verification
+    runs-on: ubuntu-latest
+    needs: health-checks
+    if: needs.health-checks.outputs.health_status == 'success'
+
+    outputs:
+      performance_status: ${{ steps.performance.outputs.status }}
+      response_time: ${{ steps.performance.outputs.response_time }}
+      throughput: ${{ steps.performance.outputs.throughput }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install performance testing tools
+        run: |
+          npm install -g artillery@latest
+          pip3 install requests statistics
+
+      - name: Response time verification
+        id: performance
+        run: |
+          echo "⚡ Running response time verification..."
+          
+          # Create performance test configuration
+          cat > performance-verification.yml << 'EOF'
+          config:
+            target: '${{ env.DEPLOYMENT_URL }}'
+            phases:
+              - duration: 60
+                arrivalRate: 10
+                name: "Warm up"
+              - duration: 120
+                arrivalRate: 20
+                name: "Load test"
+            ensure:
+              thresholds:
+                - http.response_time.p95: 2000
+                - http.response_time.p99: 3000
+                - http.codes.200: 95
+          
+          scenarios:
+            - name: "Performance Verification"
+              weight: 100
+              flow:
+                - get:
+                    url: "/health"
+                    expect:
+                      - statusCode: 200
+                - get:
+                    url: "/api/health"
+                    expect:
+                      - statusCode: 200
+                - think: 1
+                - get:
+                    url: "/api/fpl/bootstrap-static"
+                    expect:
+                      - statusCode: [200, 404]
+          EOF
+          
+          # Run performance test
+          artillery run performance-verification.yml --output performance-results.json
+          
+          # Parse results
+          RESPONSE_TIME_P95=$(cat performance-results.json | jq -r '.aggregate.latencies.p95' 2>/dev/null || echo "0")
+          THROUGHPUT=$(cat performance-results.json | jq -r '.aggregate.requestsCompleted' 2>/dev/null || echo "0")
+          
+          echo "response_time=$RESPONSE_TIME_P95" >> $GITHUB_OUTPUT
+          echo "throughput=$THROUGHPUT" >> $GITHUB_OUTPUT
+          
+          # Check if performance meets requirements
+          if (( $(echo "$RESPONSE_TIME_P95 < 2000" | bc -l) )); then
+            echo "✅ Response time acceptable: ${RESPONSE_TIME_P95}ms"
+            echo "status=success" >> $GITHUB_OUTPUT
+          else
+            echo "❌ Response time too high: ${RESPONSE_TIME_P95}ms"
+            echo "status=failure" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload performance results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: performance-verification-results
+          path: |
+            performance-verification.yml
+            performance-results.json
+
+  # Functional verification
+  functional-verification:
+    name: Functional Verification
+    runs-on: ubuntu-latest
+    needs: health-checks
+    if: needs.health-checks.outputs.health_status == 'success'
+
+    outputs:
+      functional_status: ${{ steps.functional.outputs.status }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python for functional tests
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install functional testing tools
+        run: |
+          pip3 install requests pytest playwright beautifulsoup4
+          playwright install chromium
+
+      - name: Create functional test suite
+        run: |
+          cat > functional_tests.py << 'EOF'
+          import requests
+          import pytest
+          import json
+          import time
+          from urllib.parse import urljoin
+          
+          BASE_URL = "${{ env.DEPLOYMENT_URL }}"
+          
+          class TestFunctionalVerification:
+              
+              def test_health_endpoints(self):
+                  """Test all health check endpoints"""
+                  health_endpoints = ["/health", "/api/health"]
+                  
+                  for endpoint in health_endpoints:
+                      url = urljoin(BASE_URL, endpoint)
+                      response = requests.get(url, timeout=10)
+                      assert response.status_code == 200, f"Health check failed for {endpoint}"
+              
+              def test_api_responsiveness(self):
+                  """Test API responsiveness under normal load"""
+                  url = urljoin(BASE_URL, "/api/health")
+                  
+                  response_times = []
+                  for _ in range(10):
+                      start_time = time.time()
+                      response = requests.get(url, timeout=10)
+                      end_time = time.time()
+                      
+                      assert response.status_code == 200
+                      response_times.append(end_time - start_time)
+                  
+                  avg_response_time = sum(response_times) / len(response_times)
+                  assert avg_response_time < 1.0, f"Average response time too high: {avg_response_time}s"
+              
+              def test_error_handling(self):
+                  """Test error handling for non-existent endpoints"""
+                  url = urljoin(BASE_URL, "/api/nonexistent")
+                  response = requests.get(url, timeout=10)
+                  assert response.status_code in [404, 405], "Error handling not working correctly"
+              
+              def test_security_headers(self):
+                  """Test security headers are present"""
+                  url = urljoin(BASE_URL, "/health")
+                  response = requests.get(url, timeout=10)
+                  
+                  security_headers = [
+                      'X-Frame-Options',
+                      'X-Content-Type-Options',
+                      'Strict-Transport-Security'
+                  ]
+                  
+                  for header in security_headers:
+                      assert header in response.headers, f"Security header {header} missing"
+          EOF
+
+      - name: Run functional tests
+        id: functional
+        run: |
+          echo "🧪 Running functional verification tests..."
+          
+          if pytest functional_tests.py -v --tb=short --junit-xml=functional-results.xml; then
+            echo "✅ Functional tests passed"
+            echo "status=success" >> $GITHUB_OUTPUT
+          else
+            echo "❌ Functional tests failed"
+            echo "status=failure" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload functional test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: functional-verification-results
+          path: |
+            functional_tests.py
+            functional-results.xml
+
+  # Security verification
+  security-verification:
+    name: Security Verification
+    runs-on: ubuntu-latest
+    needs: health-checks
+    if: needs.health-checks.outputs.health_status == 'success'
+
+    outputs:
+      security_status: ${{ steps.security.outputs.status }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install security scanning tools
+        run: |
+          # Install OWASP ZAP
+          wget https://github.com/zaproxy/zaproxy/releases/download/v2.14.0/ZAP_2_14_0_unix.sh
+          chmod +x ZAP_2_14_0_unix.sh
+          sudo ./ZAP_2_14_0_unix.sh -q
+          
+          # Install additional tools
+          pip3 install requests urllib3 ssl
+
+      - name: Security headers check
+        id: security
+        run: |
+          echo "🔐 Running security verification..."
+          
+          # Check security headers
+          python3 << 'EOF'
+          import requests
+          import sys
+          
+          url = "${{ env.DEPLOYMENT_URL }}/health"
+          
+          try:
+              response = requests.get(url, timeout=10)
+              headers = response.headers
+              
+              required_headers = {
+                  'X-Frame-Options': ['DENY', 'SAMEORIGIN'],
+                  'X-Content-Type-Options': ['nosniff'],
+                  'Strict-Transport-Security': None,  # Just check presence
+                  'X-XSS-Protection': None
+              }
+              
+              security_score = 0
+              total_checks = len(required_headers)
+              
+              for header, expected_values in required_headers.items():
+                  if header in headers:
+                      if expected_values is None or headers[header] in expected_values:
+                          print(f"✅ {header}: {headers[header]}")
+                          security_score += 1
+                      else:
+                          print(f"⚠️ {header}: {headers[header]} (unexpected value)")
+                  else:
+                      print(f"❌ {header}: Missing")
+              
+              print(f"Security score: {security_score}/{total_checks}")
+              
+              if security_score >= total_checks * 0.75:  # At least 75% of checks pass
+                  print("✅ Security verification passed")
+                  with open('security_status.txt', 'w') as f:
+                      f.write('success')
+              else:
+                  print("❌ Security verification failed")
+                  with open('security_status.txt', 'w') as f:
+                      f.write('failure')
+                      
+          except Exception as e:
+              print(f"❌ Security check failed: {e}")
+              with open('security_status.txt', 'w') as f:
+                  f.write('failure')
+          EOF
+          
+          SECURITY_STATUS=$(cat security_status.txt)
+          echo "status=$SECURITY_STATUS" >> $GITHUB_OUTPUT
+
+      - name: SSL/TLS configuration check
+        run: |
+          echo "🔒 Checking SSL/TLS configuration..."
+          
+          HOSTNAME=$(echo "${{ env.DEPLOYMENT_URL }}" | sed 's|https://||' | sed 's|/.*||')
+          
+          # Test SSL configuration
+          python3 << EOF
+          import ssl
+          import socket
+          
+          hostname = "$HOSTNAME"
+          port = 443
+          
+          try:
+              context = ssl.create_default_context()
+              with socket.create_connection((hostname, port), timeout=10) as sock:
+                  with context.wrap_socket(sock, server_hostname=hostname) as ssock:
+                      cert = ssock.getpeercert()
+                      cipher = ssock.cipher()
+                      version = ssock.version()
+                      
+                      print(f"✅ SSL Version: {version}")
+                      print(f"✅ Cipher: {cipher[0]} {cipher[1]}")
+                      print(f"✅ Certificate Subject: {cert['subject']}")
+                      
+                      # Check for weak protocols/ciphers
+                      weak_versions = ['SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1']
+                      if version in weak_versions:
+                          print(f"⚠️ Weak SSL version detected: {version}")
+                      else:
+                          print(f"✅ Strong SSL version: {version}")
+                          
+          except Exception as e:
+              print(f"❌ SSL check failed: {e}")
+          EOF
+
+  # Overall verification result
+  verification-result:
+    name: Verification Result
+    runs-on: ubuntu-latest
+    needs: [health-checks, performance-verification, functional-verification, security-verification]
+    if: always()
+
+    outputs:
+      overall_status: ${{ steps.result.outputs.status }}
+      should_rollback: ${{ steps.result.outputs.should_rollback }}
+
+    steps:
+      - name: Calculate overall verification result
+        id: result
+        run: |
+          HEALTH_STATUS="${{ needs.health-checks.outputs.health_status }}"
+          PERFORMANCE_STATUS="${{ needs.performance-verification.outputs.performance_status }}"
+          FUNCTIONAL_STATUS="${{ needs.functional-verification.outputs.functional_status }}"
+          SECURITY_STATUS="${{ needs.security-verification.outputs.security_status }}"
+          
+          echo "=== Verification Results ==="
+          echo "Health Checks: $HEALTH_STATUS"
+          echo "Performance: $PERFORMANCE_STATUS"
+          echo "Functional: $FUNCTIONAL_STATUS"
+          echo "Security: $SECURITY_STATUS"
+          
+          # Calculate overall status
+          if [[ "$HEALTH_STATUS" != "success" ]]; then
+            OVERALL_STATUS="critical_failure"
+            SHOULD_ROLLBACK="true"
+          elif [[ "$PERFORMANCE_STATUS" != "success" || "$FUNCTIONAL_STATUS" != "success" ]]; then
+            OVERALL_STATUS="failure"
+            SHOULD_ROLLBACK="${{ inputs.rollback_on_failure }}"
+          elif [[ "$SECURITY_STATUS" != "success" ]]; then
+            OVERALL_STATUS="warning"
+            SHOULD_ROLLBACK="false"
+          else
+            OVERALL_STATUS="success"
+            SHOULD_ROLLBACK="false"
+          fi
+          
+          echo "overall_status=$OVERALL_STATUS" >> $GITHUB_OUTPUT
+          echo "should_rollback=$SHOULD_ROLLBACK" >> $GITHUB_OUTPUT
+          
+          echo "=== Overall Result ==="
+          echo "Status: $OVERALL_STATUS"
+          echo "Should Rollback: $SHOULD_ROLLBACK"
+
+  # Rollback trigger
+  trigger-rollback:
+    name: Trigger Rollback
+    runs-on: ubuntu-latest
+    needs: verification-result
+    if: needs.verification-result.outputs.should_rollback == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH for rollback
+        uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets[format('{0}_SSH_PRIVATE_KEY', upper(env.ENVIRONMENT))] }}
+
+      - name: Execute rollback
+        run: |
+          echo "🔄 Initiating rollback for ${{ env.ENVIRONMENT }} environment..."
+          
+          # Determine target host
+          if [[ "${{ env.ENVIRONMENT }}" == "production" ]]; then
+            TARGET_HOST="${{ secrets.PRODUCTION_HOST }}"
+            TARGET_USER="${{ secrets.PRODUCTION_USER }}"
+            DEPLOYMENT_PATH="/opt/fpl-production"
+          else
+            TARGET_HOST="${{ secrets.STAGING_HOST }}"
+            TARGET_USER="${{ secrets.STAGING_USER }}"
+            DEPLOYMENT_PATH="/opt/fpl-staging"
+          fi
+          
+          # Add host to known hosts
+          ssh-keyscan -H "$TARGET_HOST" >> ~/.ssh/known_hosts
+          
+          # Execute rollback
+          ssh "$TARGET_USER@$TARGET_HOST" << EOF
+            cd "$DEPLOYMENT_PATH"
+            
+            echo "🔍 Finding latest backup..."
+            LATEST_BACKUP=\$(ls -1t backups/ | head -n 1)
+            
+            if [[ -z "\$LATEST_BACKUP" ]]; then
+              echo "❌ No backup found for rollback"
+              exit 1
+            fi
+            
+            echo "📦 Rolling back using backup: \$LATEST_BACKUP"
+            cd "backups/\$LATEST_BACKUP"
+            
+            if [[ -f "rollback.sh" ]]; then
+              chmod +x rollback.sh
+              ./rollback.sh
+            else
+              echo "❌ Rollback script not found"
+              exit 1
+            fi
+          EOF
+
+      - name: Verify rollback
+        run: |
+          echo "🔍 Verifying rollback..."
+          
+          # Wait for rollback to complete
+          sleep 60
+          
+          # Basic health check after rollback
+          MAX_RETRIES=5
+          RETRY_COUNT=0
+          
+          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+            if curl -f "${{ env.DEPLOYMENT_URL }}/health" >/dev/null 2>&1; then
+              echo "✅ Rollback verification passed"
+              break
+            else
+              echo "⏳ Rollback verification attempt $((RETRY_COUNT + 1))/$MAX_RETRIES..."
+              RETRY_COUNT=$((RETRY_COUNT + 1))
+              sleep 15
+            fi
+          done
+          
+          if [ $RETRY_COUNT -eq $MAX_RETRIES ]; then
+            echo "❌ Rollback verification failed"
+            exit 1
+          fi
+
+  # Notification
+  notify-verification-result:
+    name: Notify Verification Result
+    runs-on: ubuntu-latest
+    needs: [verification-result, trigger-rollback]
+    if: always()
+
+    steps:
+      - name: Determine notification details
+        id: notification
+        run: |
+          OVERALL_STATUS="${{ needs.verification-result.outputs.overall_status }}"
+          ROLLBACK_OCCURRED="${{ needs.trigger-rollback.result == 'success' }}"
+          
+          if [[ "$ROLLBACK_OCCURRED" == "true" ]]; then
+            MESSAGE="🔄 Deployment verification failed - Rollback completed"
+            COLOR="warning"
+          elif [[ "$OVERALL_STATUS" == "success" ]]; then
+            MESSAGE="✅ Deployment verification successful"
+            COLOR="good"
+          elif [[ "$OVERALL_STATUS" == "warning" ]]; then
+            MESSAGE="⚠️ Deployment verification completed with warnings"
+            COLOR="warning"
+          else
+            MESSAGE="❌ Deployment verification failed"
+            COLOR="danger"
+          fi
+          
+          echo "message=$MESSAGE" >> $GITHUB_OUTPUT
+          echo "color=$COLOR" >> $GITHUB_OUTPUT
+
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          channel: '#fpl-deployments'
+          custom_payload: |
+            {
+              "text": "${{ steps.notification.outputs.message }}",
+              "attachments": [
+                {
+                  "color": "${{ steps.notification.outputs.color }}",
+                  "fields": [
+                    {
+                      "title": "Environment",
+                      "value": "${{ env.ENVIRONMENT }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Image Tag",
+                      "value": "${{ env.IMAGE_TAG }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Health Checks",
+                      "value": "${{ needs.health-checks.outputs.health_status == 'success' && '✅' || '❌' }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Performance",
+                      "value": "${{ needs.performance-verification.outputs.performance_status == 'success' && '✅' || '❌' }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Functional Tests",
+                      "value": "${{ needs.functional-verification.outputs.functional_status == 'success' && '✅' || '❌' }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Security",
+                      "value": "${{ needs.security-verification.outputs.security_status == 'success' && '✅' || '❌' }}",
+                      "short": true
+                    }
+                  ],
+                  "actions": [
+                    {
+                      "type": "button",
+                      "text": "🌐 View Environment",
+                      "url": "${{ env.DEPLOYMENT_URL }}"
+                    },
+                    {
+                      "type": "button",
+                      "text": "📊 View Results",
+                      "url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                    }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

@@ -1,0 +1,351 @@
+name: Pull Request Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Quick validation checks
+  pr-validation:
+    name: PR Validation
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate PR title
+        uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check for merge conflicts
+        run: |
+          git config --global user.email "action@github.com"
+          git config --global user.name "GitHub Action"
+          git fetch origin ${{ github.base_ref }}
+          git merge-tree $(git merge-base HEAD origin/${{ github.base_ref }}) HEAD origin/${{ github.base_ref }} | grep -q '<<<<<<< ' && exit 1 || exit 0
+
+      - name: Check file size limits
+        run: |
+          find . -type f -size +10M -not -path "./.git/*" -not -path "./node_modules/*" | while read file; do
+            echo "File too large: $file"
+            exit 1
+          done
+
+  # Fast lint and format checks
+  code-quality:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+
+    strategy:
+      matrix:
+        component: [backend, mobile]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/${{ matrix.component }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: npm ci --prefer-offline --no-audit
+
+      - name: Run linting
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: npm run lint
+
+      - name: Check formatting
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: |
+          npm run format -- --check
+        continue-on-error: false
+
+      - name: Type checking (mobile only)
+        if: matrix.component == 'mobile'
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: npm run type-check
+
+  # Quick unit tests only for PRs
+  quick-tests:
+    name: Quick Tests
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+
+    strategy:
+      matrix:
+        component: [backend, mobile]
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: fpl_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 3
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/${{ matrix.component }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: npm ci --prefer-offline --no-audit
+
+      - name: Run unit tests
+        working-directory: fpl-mobile-app/${{ matrix.component }}
+        run: |
+          if [ "${{ matrix.component }}" == "backend" ]; then
+            npm run test -- --coverage --testPathIgnorePatterns=integration --maxWorkers=2
+          else
+            npm run test:unit -- --coverage --watchAll=false --maxWorkers=2
+          fi
+        env:
+          NODE_ENV: test
+          TEST_DB_HOST: localhost
+          TEST_DB_PORT: 5432
+          TEST_DB_NAME: fpl_test
+          TEST_DB_USER: test_user
+          TEST_DB_PASSWORD: test_password
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v3
+        with:
+          file: fpl-mobile-app/${{ matrix.component }}/coverage/lcov.info
+          flags: ${{ matrix.component }}-pr
+          name: ${{ matrix.component }}-pr-coverage
+
+  # Changed files impact analysis
+  impact-analysis:
+    name: Impact Analysis
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+
+    outputs:
+      backend-changed: ${{ steps.changes.outputs.backend }}
+      mobile-changed: ${{ steps.changes.outputs.mobile }}
+      ml-changed: ${{ steps.changes.outputs.ml }}
+      docs-changed: ${{ steps.changes.outputs.docs }}
+      migrations-changed: ${{ steps.changes.outputs.migrations }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check for changes
+        uses: dorny/paths-filter@v2
+        id: changes
+        with:
+          filters: |
+            backend:
+              - 'fpl-mobile-app/backend/**'
+            mobile:
+              - 'fpl-mobile-app/mobile/**'
+            ml:
+              - 'fpl-mobile-app/python-ml-service/**'
+            docs:
+              - 'docs/**'
+              - '*.md'
+            migrations:
+              - 'fpl-mobile-app/backend/src/database/migrations/**'
+
+  # Migration-specific tests when migrations change
+  migration-tests:
+    name: Migration Tests
+    runs-on: ubuntu-latest
+    needs: impact-analysis
+    if: needs.impact-analysis.outputs.migrations-changed == 'true'
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: fpl_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/backend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/backend
+        run: npm ci
+
+      - name: Run migration tests
+        working-directory: fpl-mobile-app/backend
+        run: npm test tests/unit/database/migration.test.js
+        env:
+          TEST_DB_HOST: localhost
+          TEST_DB_PORT: 5432
+          TEST_DB_NAME: fpl_test
+          TEST_DB_USER: test_user
+          TEST_DB_PASSWORD: test_password
+
+  # Performance regression tests
+  performance-check:
+    name: Performance Check
+    runs-on: ubuntu-latest
+    needs: impact-analysis
+    if: needs.impact-analysis.outputs.backend-changed == 'true' || needs.impact-analysis.outputs.mobile-changed == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install mobile dependencies
+        working-directory: fpl-mobile-app/mobile
+        run: npm ci
+
+      - name: Run performance tests
+        working-directory: fpl-mobile-app/mobile
+        run: npm run test:performance -- --watchAll=false
+        env:
+          NODE_ENV: test
+
+  # Bundle size analysis for mobile
+  bundle-analysis:
+    name: Bundle Size Analysis
+    runs-on: ubuntu-latest
+    needs: impact-analysis
+    if: needs.impact-analysis.outputs.mobile-changed == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: fpl-mobile-app/mobile/package-lock.json
+
+      - name: Install dependencies
+        working-directory: fpl-mobile-app/mobile
+        run: npm ci
+
+      - name: Build for bundle analysis
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Create a production build to analyze bundle size
+          npx expo export --platform all --output-dir dist/
+
+      - name: Analyze bundle size
+        working-directory: fpl-mobile-app/mobile
+        run: |
+          # Use a bundle analyzer to check for size regressions
+          npx expo-bundle-analyzer dist/
+        continue-on-error: true
+
+  # Security checks
+  security-check:
+    name: Security Check
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results
+        uses: github/codeql-action/upload-sarif@v2
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  # Auto-comment with test results
+  comment-pr:
+    name: Comment PR
+    runs-on: ubuntu-latest
+    needs: [pr-validation, code-quality, quick-tests, performance-check]
+    if: always() && github.event.pull_request.draft == false
+
+    steps:
+      - name: Comment PR
+        uses: actions/github-script@v6
+        with:
+          script: |
+            const results = {
+              validation: '${{ needs.pr-validation.result }}',
+              codeQuality: '${{ needs.code-quality.result }}',
+              quickTests: '${{ needs.quick-tests.result }}',
+              performanceCheck: '${{ needs.performance-check.result }}'
+            };
+            
+            let status = '✅ All PR checks passed!';
+            let details = '';
+            
+            if (Object.values(results).includes('failure')) {
+              status = '❌ Some PR checks failed';
+              details = '\n\n**Failed Checks:**\n';
+              Object.entries(results).forEach(([check, result]) => {
+                if (result === 'failure') {
+                  details += `- ${check}\n`;
+                }
+              });
+            }
+            
+            const comment = `## PR Check Results\n\n${status}${details}\n\n**Next Steps:**\n- ✅ All checks passed: Ready for review\n- ❌ Checks failed: Please fix issues and push changes`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });

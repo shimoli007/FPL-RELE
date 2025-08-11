@@ -1,0 +1,282 @@
+groups:
+- name: fpl-app-alerts
+  rules:
+  # Application Performance Alerts
+  - alert: HighErrorRate
+    expr: rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.05
+    for: 2m
+    labels:
+      severity: warning
+      service: api
+    annotations:
+      summary: "High error rate detected"
+      description: "Error rate is {{ $value | humanizePercentage }} for the last 5 minutes"
+
+  - alert: CriticalErrorRate
+    expr: rate(http_requests_total{status_code=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.15
+    for: 1m
+    labels:
+      severity: critical
+      service: api
+    annotations:
+      summary: "Critical error rate detected"
+      description: "Error rate is {{ $value | humanizePercentage }} for the last 5 minutes"
+
+  - alert: HighResponseTime
+    expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 2
+    for: 3m
+    labels:
+      severity: warning
+      service: api
+    annotations:
+      summary: "High API response time"
+      description: "95th percentile response time is {{ $value }}s"
+
+  - alert: VeryHighResponseTime
+    expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 5
+    for: 1m
+    labels:
+      severity: critical
+      service: api
+    annotations:
+      summary: "Very high API response time"
+      description: "95th percentile response time is {{ $value }}s"
+
+  # Database Alerts
+  - alert: DatabaseDown
+    expr: db_connections_active == 0
+    for: 1m
+    labels:
+      severity: critical
+      service: database
+    annotations:
+      summary: "Database appears to be down"
+      description: "No active database connections detected"
+
+  - alert: HighDatabaseConnections
+    expr: db_connections_active / db_connections_total > 0.8
+    for: 5m
+    labels:
+      severity: warning
+      service: database
+    annotations:
+      summary: "High database connection usage"
+      description: "Database connection pool is {{ $value | humanizePercentage }} full"
+
+  - alert: LowCacheHitRate
+    expr: db_cache_hit_ratio < 0.9
+    for: 10m
+    labels:
+      severity: warning
+      service: database
+    annotations:
+      summary: "Low database cache hit rate"
+      description: "Cache hit rate is {{ $value | humanizePercentage }}"
+
+  - alert: SlowDatabaseQueries
+    expr: rate(db_slow_queries_total[5m]) > 10
+    for: 3m
+    labels:
+      severity: warning
+      service: database
+    annotations:
+      summary: "High number of slow database queries"
+      description: "{{ $value }} slow queries per second"
+
+  - alert: DatabaseReplicationLag
+    expr: db_replication_lag_seconds > 300
+    for: 5m
+    labels:
+      severity: warning
+      service: database
+    annotations:
+      summary: "High database replication lag"
+      description: "Replication lag is {{ $value }}s"
+
+  # WebSocket Alerts
+  - alert: HighWebSocketConnections
+    expr: websocket_connections_active > 10000
+    for: 5m
+    labels:
+      severity: warning
+      service: websocket
+    annotations:
+      summary: "High number of WebSocket connections"
+      description: "{{ $value }} active WebSocket connections"
+
+  - alert: WebSocketConnectionErrors
+    expr: rate(websocket_connection_errors_total[5m]) > 1
+    for: 3m
+    labels:
+      severity: warning
+      service: websocket
+    annotations:
+      summary: "High WebSocket connection error rate"
+      description: "{{ $value }} connection errors per second"
+
+  - alert: HighWebSocketLatency
+    expr: histogram_quantile(0.95, rate(websocket_latency_seconds_bucket[5m])) > 1
+    for: 5m
+    labels:
+      severity: warning
+      service: websocket
+    annotations:
+      summary: "High WebSocket latency"
+      description: "95th percentile latency is {{ $value }}s"
+
+  # Push Notification Alerts
+  - alert: HighPushNotificationFailureRate
+    expr: rate(push_notifications_failed_total[5m]) / rate(push_notifications_sent_total[5m]) > 0.1
+    for: 5m
+    labels:
+      severity: warning
+      service: push-notifications
+    annotations:
+      summary: "High push notification failure rate"
+      description: "Failure rate is {{ $value | humanizePercentage }}"
+
+  - alert: LowPushNotificationDeliveryRate
+    expr: rate(push_notifications_delivered_total[5m]) / rate(push_notifications_sent_total[5m]) < 0.8
+    for: 10m
+    labels:
+      severity: warning
+      service: push-notifications
+    annotations:
+      summary: "Low push notification delivery rate"
+      description: "Delivery rate is {{ $value | humanizePercentage }}"
+
+  - alert: HighPushNotificationBounceRate
+    expr: rate(push_notifications_bounced_total[5m]) / rate(push_notifications_sent_total[5m]) > 0.05
+    for: 10m
+    labels:
+      severity: warning
+      service: push-notifications
+    annotations:
+      summary: "High push notification bounce rate"
+      description: "Bounce rate is {{ $value | humanizePercentage }}"
+
+  # User Analytics Alerts
+  - alert: LowUserRetention
+    expr: user_retention_rate{period="7d"} < 0.3
+    for: 1h
+    labels:
+      severity: warning
+      service: analytics
+    annotations:
+      summary: "Low 7-day user retention rate"
+      description: "7-day retention rate is {{ $value | humanizePercentage }}"
+
+  - alert: HighUserChurnRate
+    expr: rate(user_churn_events_total[1h]) / rate(user_sessions_total[1h]) > 0.1
+    for: 2h
+    labels:
+      severity: warning
+      service: analytics
+    annotations:
+      summary: "High user churn rate detected"
+      description: "Churn rate is {{ $value | humanizePercentage }}"
+
+  # System Resource Alerts
+  - alert: HighCPUUsage
+    expr: rate(container_cpu_usage_seconds_total{name=~"fpl-.*"}[5m]) * 100 > 80
+    for: 5m
+    labels:
+      severity: warning
+      service: system
+    annotations:
+      summary: "High CPU usage detected"
+      description: "CPU usage is {{ $value }}% on {{ $labels.name }}"
+
+  - alert: HighMemoryUsage
+    expr: container_memory_usage_bytes{name=~"fpl-.*"} / container_spec_memory_limit_bytes * 100 > 85
+    for: 5m
+    labels:
+      severity: warning
+      service: system
+    annotations:
+      summary: "High memory usage detected"
+      description: "Memory usage is {{ $value }}% on {{ $labels.name }}"
+
+  - alert: DiskSpaceLow
+    expr: (1 - (node_filesystem_avail_bytes / node_filesystem_size_bytes)) * 100 > 85
+    for: 5m
+    labels:
+      severity: warning
+      service: system
+    annotations:
+      summary: "Low disk space"
+      description: "Disk usage is {{ $value }}% on {{ $labels.device }}"
+
+  # Application-specific Alerts
+  - alert: FPLDataSyncFailure
+    expr: increase(fpl_data_sync_failures_total[1h]) > 5
+    for: 0m
+    labels:
+      severity: warning
+      service: fpl-sync
+    annotations:
+      summary: "FPL data synchronization failures"
+      description: "{{ $value }} FPL data sync failures in the last hour"
+
+  - alert: LowActiveUsers
+    expr: active_users_count{time_period="1h"} < 50
+    for: 30m
+    labels:
+      severity: warning
+      service: analytics
+    annotations:
+      summary: "Low number of active users"
+      description: "Only {{ $value }} active users in the last hour"
+
+  - alert: HighLoginFailures
+    expr: rate(user_login_attempts_total{status="failure"}[5m]) > 5
+    for: 3m
+    labels:
+      severity: warning
+      service: auth
+    annotations:
+      summary: "High number of login failures"
+      description: "{{ $value }} login failures per second"
+
+- name: fpl-app-business-alerts
+  rules:
+  # Business Logic Alerts
+  - alert: UnusualTrafficPattern
+    expr: rate(http_requests_total[5m]) > 2 * rate(http_requests_total[1h] offset 1h)
+    for: 10m
+    labels:
+      severity: warning
+      service: api
+    annotations:
+      summary: "Unusual traffic pattern detected"
+      description: "Current traffic is {{ $value }}x higher than usual"
+
+  - alert: FeatureUsageAnomaly
+    expr: rate(feature_usage_total[1h]) < 0.5 * rate(feature_usage_total[1h] offset 24h)
+    for: 2h
+    labels:
+      severity: warning
+      service: analytics
+    annotations:
+      summary: "Feature usage significantly lower than expected"
+      description: "Feature usage is down {{ $value | humanizePercentage }} compared to yesterday"
+
+  - alert: ErrorBurst
+    expr: increase(application_errors_total[5m]) > 50
+    for: 0m
+    labels:
+      severity: critical
+      service: application
+    annotations:
+      summary: "Error burst detected"
+      description: "{{ $value }} errors in the last 5 minutes"
+
+  - alert: MessageQueueBacklog
+    expr: push_notification_queue_size > 1000
+    for: 15m
+    labels:
+      severity: warning
+      service: queue
+    annotations:
+      summary: "Message queue backlog building up"
+      description: "{{ $value }} messages in push notification queue"

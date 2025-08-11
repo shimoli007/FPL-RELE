@@ -1,0 +1,302 @@
+config:
+  target: 'http://localhost:5000'
+  phases:
+    # Warm-up phase
+    - duration: 60
+      arrivalRate: 5
+      name: "Warm-up"
+    
+    # Ramp up phase
+    - duration: 120
+      arrivalRate: 5
+      rampTo: 50
+      name: "Ramp up load"
+    
+    # Sustained load phase  
+    - duration: 300
+      arrivalRate: 50
+      name: "Sustained load"
+    
+    # Peak load phase
+    - duration: 120
+      arrivalRate: 50
+      rampTo: 100
+      name: "Peak load"
+    
+    # Cool down phase
+    - duration: 60
+      arrivalRate: 100
+      rampTo: 5
+      name: "Cool down"
+
+  defaults:
+    headers:
+      'Content-Type': 'application/json'
+      'User-Agent': 'Artillery Load Test'
+
+  # Performance thresholds
+  ensure:
+    thresholds:
+      - http.response_time.p95: 2000  # 95% of requests should complete within 2s
+      - http.response_time.p99: 5000  # 99% of requests should complete within 5s
+      - http.request_rate: 45         # Should handle at least 45 req/sec
+      - http.codes.200: 85           # At least 85% success rate
+      - http.codes.500: 5            # Less than 5% server errors
+
+  # Plugins for enhanced reporting
+  plugins:
+    metrics-by-endpoint:
+      useOnlyRequestNames: true
+    
+    ensure: {}
+    
+    publish-metrics:
+      - type: datadog
+        apiKey: "{{ $processEnvironment.DD_API_KEY }}"
+        prefix: "fpl.loadtest"
+        tags:
+          - "env:test"
+          - "service:fpl-api"
+
+  # Variables for test data
+  variables:
+    testUsers:
+      - email: "loadtest1@example.com"
+        password: "LoadTest123!"
+      - email: "loadtest2@example.com" 
+        password: "LoadTest123!"
+      - email: "loadtest3@example.com"
+        password: "LoadTest123!"
+      - email: "loadtest4@example.com"
+        password: "LoadTest123!"
+      - email: "loadtest5@example.com"
+        password: "LoadTest123!"
+
+  # Processor functions
+  processor: "./load-test-functions.js"
+
+scenarios:
+  # Authentication Load Test
+  - name: "Authentication Flow"
+    weight: 20
+    flow:
+      - post:
+          url: "/api/auth/login"
+          name: "Login"
+          json:
+            email: "{{ $randomFromArray(testUsers).email }}"
+            password: "{{ $randomFromArray(testUsers).password }}"
+          capture:
+            - json: "$.token"
+              as: "authToken"
+            - json: "$.user.id"
+              as: "userId"
+          expect:
+            - statusCode: 200
+            - hasProperty: "token"
+
+      - get:
+          url: "/api/auth/profile"
+          name: "Get Profile"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          expect:
+            - statusCode: 200
+            - hasProperty: "id"
+
+      - post:
+          url: "/api/auth/refresh"
+          name: "Refresh Token"
+          json:
+            refreshToken: "{{ authToken }}"
+          expect:
+            - statusCode: 200
+
+  # FPL Data Load Test
+  - name: "FPL Data Endpoints"
+    weight: 40
+    flow:
+      - get:
+          url: "/api/fpl/bootstrap-static"
+          name: "Bootstrap Data"
+          expect:
+            - statusCode: 200
+            - hasProperty: "elements"
+            - hasProperty: "teams"
+            - hasProperty: "events"
+
+      - get:
+          url: "/api/fpl/fixtures"
+          name: "Fixtures"
+          expect:
+            - statusCode: 200
+
+      - get:
+          url: "/api/fpl/fixtures?event=1"
+          name: "Gameweek Fixtures"
+          expect:
+            - statusCode: 200
+
+      - get:
+          url: "/api/fpl/element-summary/{{ $randomInt(1, 100) }}"
+          name: "Player Summary"
+          expect:
+            - statusCode: [200, 404]
+
+      - get:
+          url: "/api/fpl/live/{{ $randomInt(1, 38) }}"
+          name: "Live Gameweek Data"
+          expect:
+            - statusCode: [200, 400]
+
+  # League Management Load Test
+  - name: "League Management"
+    weight: 25
+    flow:
+      # Login first
+      - post:
+          url: "/api/auth/login" 
+          name: "Login for League"
+          json:
+            email: "{{ $randomFromArray(testUsers).email }}"
+            password: "{{ $randomFromArray(testUsers).password }}"
+          capture:
+            - json: "$.token"
+              as: "authToken"
+            - json: "$.user.id"
+              as: "userId"
+
+      # Create league
+      - post:
+          url: "/api/leagues"
+          name: "Create League"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          json:
+            name: "Load Test League {{ $timestamp }}"
+            description: "League created during load testing"
+            maxParticipants: 100
+            divisionsCount: 5
+          capture:
+            - json: "$.id"
+              as: "leagueId"
+          expect:
+            - statusCode: 201
+
+      # Get league details
+      - get:
+          url: "/api/leagues/{{ leagueId }}"
+          name: "Get League Details"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          expect:
+            - statusCode: 200
+
+      # List user's leagues
+      - get:
+          url: "/api/users/{{ userId }}/leagues"
+          name: "User Leagues"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          expect:
+            - statusCode: 200
+
+  # WebSocket Connection Test
+  - name: "WebSocket Load"
+    weight: 10
+    flow:
+      # Authenticate first
+      - post:
+          url: "/api/auth/login"
+          name: "Login for WebSocket"
+          json:
+            email: "{{ $randomFromArray(testUsers).email }}"
+            password: "{{ $randomFromArray(testUsers).password }}"
+          capture:
+            - json: "$.token"
+              as: "authToken"
+
+      # Test WebSocket endpoint (if HTTP fallback available)
+      - get:
+          url: "/api/ws/status"
+          name: "WebSocket Status"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          expect:
+            - statusCode: 200
+
+  # Analytics and Recommendations
+  - name: "Analytics Load"
+    weight: 15
+    flow:
+      # Login
+      - post:
+          url: "/api/auth/login"
+          name: "Login for Analytics"
+          json:
+            email: "{{ $randomFromArray(testUsers).email }}"
+            password: "{{ $randomFromArray(testUsers).password }}"
+          capture:
+            - json: "$.token" 
+              as: "authToken"
+            - json: "$.user.id"
+              as: "userId"
+
+      # Get user analytics
+      - get:
+          url: "/api/analytics/user/{{ userId }}/performance"
+          name: "User Performance"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          expect:
+            - statusCode: [200, 404]
+
+      # Get AI recommendations
+      - get:
+          url: "/api/mcp/recommendations/{{ $randomInt(1, 100) }}"
+          name: "AI Recommendations"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          expect:
+            - statusCode: [200, 404]
+
+      # Get transfer suggestions
+      - get:
+          url: "/api/analytics/transfers/suggestions"
+          name: "Transfer Suggestions"
+          headers:
+            Authorization: "Bearer {{ authToken }}"
+          expect:
+            - statusCode: 200
+
+  # Error Scenarios
+  - name: "Error Handling"
+    weight: 5
+    flow:
+      # Test various error conditions
+      - get:
+          url: "/api/nonexistent"
+          name: "404 Test"
+          expect:
+            - statusCode: 404
+
+      - post:
+          url: "/api/auth/login"
+          name: "Invalid Login"
+          json:
+            email: "invalid@example.com"
+            password: "wrongpassword"
+          expect:
+            - statusCode: 401
+
+      - get:
+          url: "/api/fpl/element-summary/999999"
+          name: "Invalid Player"
+          expect:
+            - statusCode: 404
+
+      - get:
+          url: "/api/auth/profile"
+          name: "Unauthorized Access"
+          expect:
+            - statusCode: 401

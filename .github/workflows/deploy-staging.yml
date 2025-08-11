@@ -1,0 +1,516 @@
+name: Deploy to Staging
+
+on:
+  push:
+    branches: [ develop ]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Docker image tag to deploy'
+        required: false
+        default: 'latest'
+        type: string
+      force_deploy:
+        description: 'Force deployment even if tests fail'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: staging-deployment
+  cancel-in-progress: false
+
+env:
+  REGISTRY_URL: ${{ secrets.CONTAINER_REGISTRY }}
+  STAGING_HOST: ${{ secrets.STAGING_HOST }}
+  STAGING_USER: ${{ secrets.STAGING_USER }}
+  DEPLOYMENT_PATH: /opt/fpl-staging
+
+jobs:
+  # Pre-deployment checks
+  pre-deployment-checks:
+    name: Pre-deployment Checks
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop' || github.event_name == 'workflow_dispatch'
+
+    outputs:
+      should_deploy: ${{ steps.checks.outputs.should_deploy }}
+      image_tag: ${{ steps.tag.outputs.image_tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine image tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            IMAGE_TAG="${{ github.event.inputs.image_tag }}"
+          else
+            IMAGE_TAG="staging-$(git rev-parse --short HEAD)"
+          fi
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "Using image tag: $IMAGE_TAG"
+
+      - name: Check recent CI results
+        id: checks
+        run: |
+          # Get latest commit hash
+          COMMIT_SHA="${{ github.sha }}"
+          
+          # Check if CI passed for this commit (simplified check)
+          echo "Checking CI status for commit: $COMMIT_SHA"
+          
+          # In a real scenario, you would check the CI status via GitHub API
+          # For now, we'll assume CI passed unless force_deploy is used
+          FORCE_DEPLOY="${{ github.event.inputs.force_deploy }}"
+          
+          if [[ "$FORCE_DEPLOY" == "true" ]]; then
+            echo "Force deploy enabled, skipping CI checks"
+            echo "should_deploy=true" >> $GITHUB_OUTPUT
+          else
+            echo "should_deploy=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Verify container images exist
+        run: |
+          IMAGE_TAG="${{ steps.tag.outputs.image_tag }}"
+          
+          # Check if images exist in registry
+          echo "Verifying images exist for tag: $IMAGE_TAG"
+          
+          # Backend image
+          if ! docker manifest inspect ${{ env.REGISTRY_URL }}/fpl-backend:$IMAGE_TAG >/dev/null 2>&1; then
+            echo "Backend image not found, triggering build..."
+            echo "BUILD_REQUIRED=true" >> $GITHUB_ENV
+          fi
+          
+          # ML service image
+          if ! docker manifest inspect ${{ env.REGISTRY_URL }}/fpl-ml-service:$IMAGE_TAG >/dev/null 2>&1; then
+            echo "ML service image not found, triggering build..."
+            echo "BUILD_REQUIRED=true" >> $GITHUB_ENV
+          fi
+
+  # Build images if they don't exist
+  build-images:
+    name: Build and Push Images
+    runs-on: ubuntu-latest
+    needs: pre-deployment-checks
+    if: env.BUILD_REQUIRED == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY_URL }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./fpl-mobile-app/backend
+          file: ./fpl-mobile-app/backend/Dockerfile
+          target: production
+          push: true
+          tags: |
+            ${{ env.REGISTRY_URL }}/fpl-backend:${{ needs.pre-deployment-checks.outputs.image_tag }}
+            ${{ env.REGISTRY_URL }}/fpl-backend:staging-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+
+      - name: Build and push ML service image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./fpl-mobile-app/python-ml-service
+          file: ./fpl-mobile-app/python-ml-service/Dockerfile
+          target: production
+          push: true
+          tags: |
+            ${{ env.REGISTRY_URL }}/fpl-ml-service:${{ needs.pre-deployment-checks.outputs.image_tag }}
+            ${{ env.REGISTRY_URL }}/fpl-ml-service:staging-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+
+      - name: Build and push NGINX image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./infrastructure/docker/nginx
+          file: ./infrastructure/docker/nginx/Dockerfile
+          target: production
+          push: true
+          tags: |
+            ${{ env.REGISTRY_URL }}/fpl-nginx:${{ needs.pre-deployment-checks.outputs.image_tag }}
+            ${{ env.REGISTRY_URL }}/fpl-nginx:staging-latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
+
+  # Deploy to staging environment
+  deploy-to-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-checks, build-images]
+    if: always() && needs.pre-deployment-checks.outputs.should_deploy == 'true'
+
+    environment:
+      name: staging
+      url: https://staging.fpl-app.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+
+      - name: Add staging server to known hosts
+        run: |
+          ssh-keyscan -H ${{ env.STAGING_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Create deployment package
+        run: |
+          # Create deployment package with necessary files
+          mkdir -p deployment-package
+          
+          # Copy Docker Compose files
+          cp docker-compose.staging.yml deployment-package/
+          cp .env.staging deployment-package/
+          
+          # Copy infrastructure configs
+          cp -r infrastructure/ deployment-package/
+          
+          # Copy deployment scripts
+          cp -r scripts/ deployment-package/
+          
+          # Create deployment info
+          cat > deployment-package/deployment-info.json << EOF
+          {
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "commit_sha": "${{ github.sha }}",
+            "commit_message": "$(git log -1 --pretty=%B | head -n 1)",
+            "image_tag": "${{ needs.pre-deployment-checks.outputs.image_tag }}",
+            "deployed_by": "${{ github.actor }}",
+            "branch": "${{ github.ref_name }}",
+            "environment": "staging"
+          }
+          EOF
+
+      - name: Upload deployment package
+        run: |
+          scp -r deployment-package/ ${{ env.STAGING_USER }}@${{ env.STAGING_HOST }}:${{ env.DEPLOYMENT_PATH }}/
+
+      - name: Backup current deployment
+        run: |
+          ssh ${{ env.STAGING_USER }}@${{ env.STAGING_HOST }} << 'EOF'
+            cd ${{ env.DEPLOYMENT_PATH }}
+            
+            # Create backup of current deployment
+            BACKUP_DIR="backups/$(date +%Y%m%d_%H%M%S)_$(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+            mkdir -p "$BACKUP_DIR"
+            
+            # Backup current configuration
+            if [ -f docker-compose.staging.yml ]; then
+              cp docker-compose.staging.yml "$BACKUP_DIR/"
+            fi
+            
+            if [ -f .env.staging ]; then
+              cp .env.staging "$BACKUP_DIR/"
+            fi
+            
+            # Backup database (optional, for small staging databases)
+            if docker ps -q -f name=fpl-postgres-staging; then
+              docker exec fpl-postgres-staging pg_dump -U fpl_user fpl_staging > "$BACKUP_DIR/database_backup.sql"
+            fi
+            
+            # Keep only last 10 backups
+            ls -1t backups/ | tail -n +11 | xargs -r -I {} rm -rf "backups/{}"
+            
+            echo "Backup created: $BACKUP_DIR"
+          EOF
+
+      - name: Deploy to staging
+        run: |
+          ssh ${{ env.STAGING_USER }}@${{ env.STAGING_HOST }} << 'EOF'
+            set -e
+            cd ${{ env.DEPLOYMENT_PATH }}
+            
+            # Move deployment package files
+            cp -r deployment-package/* .
+            rm -rf deployment-package/
+            
+            # Set environment variables
+            export REGISTRY_URL="${{ env.REGISTRY_URL }}"
+            export IMAGE_TAG="${{ needs.pre-deployment-checks.outputs.image_tag }}"
+            export ENVIRONMENT="staging"
+            
+            # Pull latest images
+            echo "Pulling Docker images..."
+            docker-compose -f docker-compose.staging.yml pull
+            
+            # Run database migrations (if needed)
+            echo "Running database migrations..."
+            docker-compose -f docker-compose.staging.yml run --rm backend npm run migrate
+            
+            # Deploy services with rolling update
+            echo "Deploying services..."
+            
+            # Start infrastructure services first
+            docker-compose -f docker-compose.staging.yml up -d postgres redis
+            sleep 10
+            
+            # Deploy backend services with zero-downtime
+            docker-compose -f docker-compose.staging.yml up -d --no-deps backend ml-service websocket
+            sleep 15
+            
+            # Update load balancer
+            docker-compose -f docker-compose.staging.yml up -d --no-deps nginx
+            
+            # Start monitoring services
+            docker-compose -f docker-compose.staging.yml up -d prometheus grafana alertmanager fluent-bit
+            
+            # Clean up old images
+            docker image prune -f
+            
+            echo "Deployment completed successfully!"
+          EOF
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for services to be ready..."
+          sleep 30
+          
+          # Check service health
+          MAX_RETRIES=30
+          RETRY_COUNT=0
+          
+          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+            if curl -f -s https://staging.fpl-app.com/health > /dev/null; then
+              echo "Staging environment is ready!"
+              break
+            fi
+            
+            echo "Waiting for staging environment... ($((RETRY_COUNT + 1))/$MAX_RETRIES)"
+            sleep 10
+            RETRY_COUNT=$((RETRY_COUNT + 1))
+          done
+          
+          if [ $RETRY_COUNT -eq $MAX_RETRIES ]; then
+            echo "❌ Staging environment failed to become ready within timeout"
+            exit 1
+          fi
+
+  # Post-deployment verification
+  verify-deployment:
+    name: Verify Deployment
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-checks, deploy-to-staging]
+    if: always() && needs.deploy-to-staging.result == 'success'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install test dependencies
+        run: npm install -g artillery@latest
+
+      - name: Run health checks
+        run: |
+          echo "Running comprehensive health checks..."
+          
+          # Basic health check
+          if ! curl -f https://staging.fpl-app.com/health; then
+            echo "❌ Basic health check failed"
+            exit 1
+          fi
+          
+          # API health check
+          if ! curl -f https://staging.fpl-app.com/api/health; then
+            echo "❌ API health check failed"
+            exit 1
+          fi
+          
+          # Database connectivity check
+          if ! curl -f https://staging.fpl-app.com/api/health/database; then
+            echo "❌ Database health check failed"
+            exit 1
+          fi
+          
+          # Redis connectivity check
+          if ! curl -f https://staging.fpl-app.com/api/health/cache; then
+            echo "❌ Cache health check failed"
+            exit 1
+          fi
+          
+          echo "✅ All health checks passed!"
+
+      - name: Run smoke tests
+        run: |
+          # Create a simple smoke test configuration
+          cat > staging-smoke-test.yml << 'EOF'
+          config:
+            target: 'https://staging.fpl-app.com'
+            phases:
+              - duration: 60
+                arrivalRate: 2
+            ensure:
+              thresholds:
+                - http.response_time.p95: 3000
+                - http.codes.200: 90
+          
+          scenarios:
+            - name: "Smoke Test"
+              flow:
+                - get:
+                    url: "/health"
+                    expect:
+                      - statusCode: 200
+                - get:
+                    url: "/api/health"
+                    expect:
+                      - statusCode: 200
+                - get:
+                    url: "/api/fpl/bootstrap-static"
+                    expect:
+                      - statusCode: [200, 404]
+          EOF
+          
+          echo "Running smoke tests..."
+          artillery run staging-smoke-test.yml --output smoke-test-results.json
+          
+          # Generate report
+          artillery report smoke-test-results.json --output smoke-test-report.html
+
+      - name: Upload smoke test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: staging-smoke-test-results
+          path: |
+            smoke-test-results.json
+            smoke-test-report.html
+
+      - name: Check deployment metrics
+        run: |
+          # Check key metrics from the deployment
+          echo "Checking deployment metrics..."
+          
+          # Memory usage check
+          if ! curl -s https://staging.fpl-app.com/api/metrics | grep -q "process_resident_memory_bytes"; then
+            echo "⚠️ Metrics endpoint not responding correctly"
+          else
+            echo "✅ Metrics endpoint is healthy"
+          fi
+          
+          # Response time check
+          RESPONSE_TIME=$(curl -o /dev/null -s -w '%{time_total}' https://staging.fpl-app.com/health)
+          echo "Response time: ${RESPONSE_TIME}s"
+          
+          if (( $(echo "$RESPONSE_TIME > 2.0" | bc -l) )); then
+            echo "⚠️ Response time is higher than expected"
+          else
+            echo "✅ Response time is acceptable"
+          fi
+
+  # Notify deployment result
+  notify-deployment:
+    name: Notify Deployment Result
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-checks, deploy-to-staging, verify-deployment]
+    if: always()
+
+    steps:
+      - name: Determine deployment status
+        id: status
+        run: |
+          DEPLOY_STATUS="${{ needs.deploy-to-staging.result }}"
+          VERIFY_STATUS="${{ needs.verify-deployment.result }}"
+          IMAGE_TAG="${{ needs.pre-deployment-checks.outputs.image_tag }}"
+          
+          if [[ "$DEPLOY_STATUS" == "success" && "$VERIFY_STATUS" == "success" ]]; then
+            STATUS="success"
+            MESSAGE="✅ Staging deployment successful!"
+          elif [[ "$DEPLOY_STATUS" == "success" && "$VERIFY_STATUS" != "success" ]]; then
+            STATUS="warning"
+            MESSAGE="⚠️ Staging deployment completed but verification failed"
+          else
+            STATUS="failure"
+            MESSAGE="❌ Staging deployment failed"
+          fi
+          
+          echo "status=$STATUS" >> $GITHUB_OUTPUT
+          echo "message=$MESSAGE" >> $GITHUB_OUTPUT
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          channel: '#fpl-deployments'
+          custom_payload: |
+            {
+              "text": "${{ steps.status.outputs.message }}",
+              "attachments": [
+                {
+                  "color": "${{ steps.status.outputs.status == 'success' && 'good' || steps.status.outputs.status == 'warning' && 'warning' || 'danger' }}",
+                  "fields": [
+                    {
+                      "title": "Environment",
+                      "value": "Staging",
+                      "short": true
+                    },
+                    {
+                      "title": "Branch",
+                      "value": "${{ github.ref_name }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Image Tag",
+                      "value": "${{ steps.status.outputs.image_tag }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Deployed by",
+                      "value": "${{ github.actor }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Commit",
+                      "value": "<https://github.com/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>",
+                      "short": false
+                    }
+                  ],
+                  "actions": [
+                    {
+                      "type": "button",
+                      "text": "View Staging",
+                      "url": "https://staging.fpl-app.com"
+                    },
+                    {
+                      "type": "button",
+                      "text": "View Logs",
+                      "url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                    }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

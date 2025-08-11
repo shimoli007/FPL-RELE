@@ -1,0 +1,629 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Docker image tag to deploy'
+        required: false
+        default: 'latest'
+        type: string
+      skip_tests:
+        description: 'Skip pre-deployment tests'
+        required: false
+        default: false
+        type: boolean
+      maintenance_mode:
+        description: 'Enable maintenance mode during deployment'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+env:
+  REGISTRY_URL: ${{ secrets.CONTAINER_REGISTRY }}
+  PRODUCTION_HOST: ${{ secrets.PRODUCTION_HOST }}
+  PRODUCTION_USER: ${{ secrets.PRODUCTION_USER }}
+  DEPLOYMENT_PATH: /opt/fpl-production
+
+jobs:
+  # Pre-deployment validation
+  pre-deployment-validation:
+    name: Pre-deployment Validation
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+
+    outputs:
+      should_deploy: ${{ steps.validation.outputs.should_deploy }}
+      image_tag: ${{ steps.tag.outputs.image_tag }}
+      tests_passed: ${{ steps.tests.outputs.tests_passed }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine image tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            IMAGE_TAG="${{ github.event.inputs.image_tag }}"
+          else
+            IMAGE_TAG="prod-$(git rev-parse --short HEAD)"
+          fi
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+          echo "Using image tag: $IMAGE_TAG"
+
+      - name: Validate production readiness
+        id: validation
+        run: |
+          # Check if this is a valid production branch
+          if [[ "${{ github.ref }}" != "refs/heads/main" && "${{ github.event_name }}" != "workflow_dispatch" ]]; then
+            echo "❌ Production deployments only allowed from main branch"
+            echo "should_deploy=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          # Check for required secrets
+          REQUIRED_SECRETS=("CONTAINER_REGISTRY" "PRODUCTION_HOST" "PRODUCTION_USER" "PRODUCTION_SSH_PRIVATE_KEY")
+          for secret in "${REQUIRED_SECRETS[@]}"; do
+            if [[ -z "${!secret}" ]]; then
+              echo "❌ Required secret $secret is not set"
+              echo "should_deploy=false" >> $GITHUB_OUTPUT
+              exit 1
+            fi
+          done
+
+          # Check commit message for production deployment markers
+          COMMIT_MSG="$(git log -1 --pretty=%B)"
+          if [[ "${{ github.event_name }}" == "push" ]] && ! echo "$COMMIT_MSG" | grep -E "\[prod\]|\[production\]|\[release\]"; then
+            echo "❌ Commit message must contain [prod], [production], or [release] for auto-deployment"
+            echo "should_deploy=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+
+          echo "✅ Production validation passed"
+          echo "should_deploy=true" >> $GITHUB_OUTPUT
+
+      - name: Verify container images exist
+        run: |
+          IMAGE_TAG="${{ steps.tag.outputs.image_tag }}"
+          
+          # Check if production images exist in registry
+          echo "Verifying production images exist for tag: $IMAGE_TAG"
+          
+          SERVICES=("fpl-backend" "fpl-ml-service" "fpl-nginx")
+          for service in "${SERVICES[@]}"; do
+            if ! docker manifest inspect ${{ env.REGISTRY_URL }}/$service:$IMAGE_TAG >/dev/null 2>&1; then
+              echo "❌ Production image not found: $service:$IMAGE_TAG"
+              echo "Please ensure images are built and tagged for production"
+              exit 1
+            else
+              echo "✅ Found image: $service:$IMAGE_TAG"
+            fi
+          done
+
+      - name: Run pre-deployment tests
+        id: tests
+        if: github.event.inputs.skip_tests != 'true'
+        run: |
+          echo "Running pre-deployment validation tests..."
+          
+          # Run quick smoke tests against staging
+          STAGING_URL="https://staging.fpl-app.com"
+          
+          # Health checks
+          if ! curl -f "$STAGING_URL/health" >/dev/null 2>&1; then
+            echo "❌ Staging health check failed"
+            echo "tests_passed=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+          
+          # API checks
+          if ! curl -f "$STAGING_URL/api/health" >/dev/null 2>&1; then
+            echo "❌ Staging API health check failed"
+            echo "tests_passed=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+          
+          echo "✅ Pre-deployment tests passed"
+          echo "tests_passed=true" >> $GITHUB_OUTPUT
+
+  # Manual approval gate
+  approve-production-deployment:
+    name: Approve Production Deployment
+    runs-on: ubuntu-latest
+    needs: pre-deployment-validation
+    if: needs.pre-deployment-validation.outputs.should_deploy == 'true'
+    
+    environment:
+      name: production
+      url: https://fpl-app.com
+
+    steps:
+      - name: Request deployment approval
+        uses: trstringer/manual-approval@v1
+        with:
+          secret: ${{ secrets.GITHUB_TOKEN }}
+          approvers: ${{ secrets.PRODUCTION_APPROVERS }}
+          minimum-approvals: 2
+          issue-title: "🚀 Production Deployment Approval Required"
+          issue-body: |
+            ## Production Deployment Request
+            
+            **Branch**: ${{ github.ref_name }}
+            **Commit**: ${{ github.sha }}
+            **Image Tag**: ${{ needs.pre-deployment-validation.outputs.image_tag }}
+            **Triggered by**: ${{ github.actor }}
+            **Timestamp**: ${{ github.event.head_commit.timestamp }}
+            
+            ### Changes Summary
+            ${{ github.event.head_commit.message }}
+            
+            ### Pre-deployment Checks
+            - ✅ Container images verified
+            - ✅ Security validation passed
+            ${{ needs.pre-deployment-validation.outputs.tests_passed == 'true' && '- ✅ Pre-deployment tests passed' || '- ⚠️ Pre-deployment tests skipped' }}
+            
+            ### Deployment Plan
+            1. Enable maintenance mode (if selected)
+            2. Backup current production database
+            3. Deploy new containers with rolling update
+            4. Run database migrations
+            5. Perform health checks
+            6. Disable maintenance mode
+            
+            **Please review the changes and approve if ready for production deployment.**
+            
+            ### Quick Links
+            - [View Changes](https://github.com/${{ github.repository }}/compare/HEAD~1..HEAD)
+            - [Staging Environment](https://staging.fpl-app.com)
+            - [Production Monitoring](https://monitoring.fpl-app.com)
+          exclude-workflow-initiator-as-approver: false
+
+  # Production deployment with maintenance mode
+  deploy-to-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-validation, approve-production-deployment]
+    
+    environment:
+      name: production
+      url: https://fpl-app.com
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.8.0
+        with:
+          ssh-private-key: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+
+      - name: Add production server to known hosts
+        run: |
+          ssh-keyscan -H ${{ env.PRODUCTION_HOST }} >> ~/.ssh/known_hosts
+
+      - name: Enable maintenance mode
+        if: github.event.inputs.maintenance_mode != 'false'
+        run: |
+          ssh ${{ env.PRODUCTION_USER }}@${{ env.PRODUCTION_HOST }} << 'EOF'
+            cd ${{ env.DEPLOYMENT_PATH }}
+            
+            # Enable maintenance page
+            if [ -f nginx/maintenance.html ]; then
+              cp nginx/maintenance.html /var/www/html/maintenance.html
+              
+              # Update nginx to serve maintenance page
+              docker exec fpl-nginx-prod nginx -s reload || true
+            fi
+            
+            echo "✅ Maintenance mode enabled"
+          EOF
+
+      - name: Create deployment package
+        run: |
+          mkdir -p deployment-package
+          
+          # Copy production configuration
+          cp docker-compose.prod.yml deployment-package/
+          cp .env.production deployment-package/
+          
+          # Copy infrastructure configs
+          cp -r infrastructure/ deployment-package/
+          
+          # Copy deployment and rollback scripts
+          cp -r scripts/ deployment-package/
+          
+          # Create deployment metadata
+          cat > deployment-package/deployment-info.json << EOF
+          {
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "commit_sha": "${{ github.sha }}",
+            "commit_message": "$(git log -1 --pretty=%B | head -n 1)",
+            "image_tag": "${{ needs.pre-deployment-validation.outputs.image_tag }}",
+            "deployed_by": "${{ github.actor }}",
+            "branch": "${{ github.ref_name }}",
+            "environment": "production",
+            "approval_required": true,
+            "maintenance_mode": "${{ github.event.inputs.maintenance_mode != 'false' }}"
+          }
+          EOF
+
+      - name: Upload deployment package
+        run: |
+          scp -r deployment-package/ ${{ env.PRODUCTION_USER }}@${{ env.PRODUCTION_HOST }}:${{ env.DEPLOYMENT_PATH }}/
+
+      - name: Backup current production state
+        run: |
+          ssh ${{ env.PRODUCTION_USER }}@${{ env.PRODUCTION_HOST }} << 'EOF'
+            cd ${{ env.DEPLOYMENT_PATH }}
+            
+            # Create timestamped backup directory
+            BACKUP_DIR="backups/$(date +%Y%m%d_%H%M%S)_pre_deployment"
+            mkdir -p "$BACKUP_DIR"
+            
+            # Backup configuration files
+            cp docker-compose.prod.yml "$BACKUP_DIR/" 2>/dev/null || true
+            cp .env.production "$BACKUP_DIR/" 2>/dev/null || true
+            
+            # Backup database
+            echo "Creating database backup..."
+            docker exec fpl-postgres-primary pg_dump -U fpl_user fpl_prod | gzip > "$BACKUP_DIR/database_backup.sql.gz"
+            
+            # Backup Redis data
+            docker exec fpl-redis-master redis-cli BGSAVE
+            sleep 5
+            docker cp fpl-redis-master:/data/dump.rdb "$BACKUP_DIR/redis_backup.rdb"
+            
+            # Store current image versions
+            docker images --format "table {{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.CreatedAt}}" | grep fpl > "$BACKUP_DIR/current_images.txt"
+            
+            # Create rollback script
+            cat > "$BACKUP_DIR/rollback.sh" << 'ROLLBACK_EOF'
+            #!/bin/bash
+            set -e
+            echo "🔄 Rolling back production deployment..."
+            
+            cd $(dirname "$0")
+            BACKUP_DIR=$(pwd)
+            DEPLOY_DIR="${{ env.DEPLOYMENT_PATH }}"
+            
+            # Restore configuration
+            cp docker-compose.prod.yml "$DEPLOY_DIR/"
+            cp .env.production "$DEPLOY_DIR/"
+            
+            # Restore database
+            echo "Restoring database..."
+            gunzip -c database_backup.sql.gz | docker exec -i fpl-postgres-primary psql -U fpl_user -d fpl_prod
+            
+            # Restart services with old configuration
+            cd "$DEPLOY_DIR"
+            docker-compose -f docker-compose.prod.yml up -d --force-recreate
+            
+            echo "✅ Rollback completed"
+            ROLLBACK_EOF
+            
+            chmod +x "$BACKUP_DIR/rollback.sh"
+            
+            # Keep only last 10 backups
+            ls -1t backups/ | tail -n +11 | xargs -r -I {} rm -rf "backups/{}"
+            
+            echo "✅ Backup created: $BACKUP_DIR"
+          EOF
+
+      - name: Deploy to production
+        run: |
+          ssh ${{ env.PRODUCTION_USER }}@${{ env.PRODUCTION_HOST }} << 'EOF'
+            set -e
+            cd ${{ env.DEPLOYMENT_PATH }}
+            
+            # Move deployment package
+            cp -r deployment-package/* .
+            rm -rf deployment-package/
+            
+            # Set deployment environment variables
+            export REGISTRY_URL="${{ env.REGISTRY_URL }}"
+            export IMAGE_TAG="${{ needs.pre-deployment-validation.outputs.image_tag }}"
+            export ENVIRONMENT="production"
+            
+            echo "🚀 Starting production deployment..."
+            
+            # Pull new images
+            echo "📦 Pulling Docker images..."
+            docker-compose -f docker-compose.prod.yml pull
+            
+            # Run database migrations
+            echo "🔄 Running database migrations..."
+            docker-compose -f docker-compose.prod.yml run --rm backend npm run migrate:prod
+            
+            # Rolling deployment of application services
+            echo "🔄 Deploying application services..."
+            
+            # Deploy backend services with zero-downtime rolling update
+            docker-compose -f docker-compose.prod.yml up -d --no-deps backend-1
+            sleep 15
+            
+            # Health check for first backend
+            timeout 60s bash -c 'until docker exec fpl-backend-1-prod curl -f http://localhost:5000/health; do sleep 2; done'
+            
+            # Deploy second backend
+            docker-compose -f docker-compose.prod.yml up -d --no-deps backend-2
+            sleep 15
+            
+            # Deploy ML services
+            docker-compose -f docker-compose.prod.yml up -d --no-deps ml-service-1 ml-service-2
+            sleep 10
+            
+            # Deploy WebSocket services
+            docker-compose -f docker-compose.prod.yml up -d --no-deps websocket-1 websocket-2
+            sleep 10
+            
+            # Update load balancer last
+            docker-compose -f docker-compose.prod.yml up -d --no-deps nginx
+            
+            # Clean up old images
+            docker image prune -f
+            
+            echo "✅ Production deployment completed!"
+          EOF
+
+      - name: Post-deployment health checks
+        run: |
+          echo "🔍 Running post-deployment health checks..."
+          
+          # Wait for services to stabilize
+          sleep 30
+          
+          # Comprehensive health checks
+          HEALTH_CHECKS=(
+            "https://fpl-app.com/health"
+            "https://fpl-app.com/api/health"
+            "https://fpl-app.com/api/health/database"
+            "https://fpl-app.com/api/health/cache"
+          )
+          
+          for endpoint in "${HEALTH_CHECKS[@]}"; do
+            echo "Checking $endpoint..."
+            if ! curl -f "$endpoint" >/dev/null 2>&1; then
+              echo "❌ Health check failed: $endpoint"
+              exit 1
+            fi
+            echo "✅ Health check passed: $endpoint"
+          done
+
+      - name: Disable maintenance mode
+        if: github.event.inputs.maintenance_mode != 'false'
+        run: |
+          ssh ${{ env.PRODUCTION_USER }}@${{ env.PRODUCTION_HOST }} << 'EOF'
+            cd ${{ env.DEPLOYMENT_PATH }}
+            
+            # Remove maintenance page and reload nginx
+            rm -f /var/www/html/maintenance.html
+            docker exec fpl-nginx-prod nginx -s reload
+            
+            echo "✅ Maintenance mode disabled"
+          EOF
+
+      - name: Run production smoke tests
+        run: |
+          echo "🧪 Running production smoke tests..."
+          
+          # Create smoke test configuration
+          cat > production-smoke-test.yml << 'EOF'
+          config:
+            target: 'https://fpl-app.com'
+            phases:
+              - duration: 120
+                arrivalRate: 5
+            ensure:
+              thresholds:
+                - http.response_time.p95: 2000
+                - http.codes.200: 95
+                - http.codes.4xx: 5
+          
+          scenarios:
+            - name: "Production Smoke Test"
+              weight: 100
+              flow:
+                - get:
+                    url: "/health"
+                    expect:
+                      - statusCode: 200
+                - get:
+                    url: "/api/health"
+                    expect:
+                      - statusCode: 200
+                - get:
+                    url: "/api/fpl/bootstrap-static"
+                    expect:
+                      - statusCode: [200, 404]
+          EOF
+          
+          # Install Artillery if not present
+          npm install -g artillery@latest
+          
+          # Run smoke tests
+          artillery run production-smoke-test.yml --output production-smoke-results.json
+
+      - name: Upload production test results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: production-smoke-test-results
+          path: |
+            production-smoke-test.yml
+            production-smoke-results.json
+
+  # Deployment verification and monitoring setup
+  verify-production-deployment:
+    name: Verify Production Deployment
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-validation, deploy-to-production]
+    if: always() && needs.deploy-to-production.result == 'success'
+
+    steps:
+      - name: Verify deployment metrics
+        run: |
+          echo "📊 Verifying production metrics..."
+          
+          # Check key performance indicators
+          METRICS_URL="https://fpl-app.com/api/metrics"
+          
+          # Response time check
+          RESPONSE_TIME=$(curl -o /dev/null -s -w '%{time_total}' https://fpl-app.com/health)
+          echo "Response time: ${RESPONSE_TIME}s"
+          
+          if (( $(echo "$RESPONSE_TIME > 1.0" | bc -l) )); then
+            echo "⚠️ Response time higher than expected in production"
+          else
+            echo "✅ Response time acceptable"
+          fi
+          
+          # Memory and CPU usage (via metrics endpoint)
+          if curl -s "$METRICS_URL" | grep -q "process_resident_memory_bytes"; then
+            echo "✅ Metrics endpoint responding"
+          else
+            echo "⚠️ Metrics endpoint not responding correctly"
+          fi
+
+      - name: Update deployment status
+        run: |
+          # Create deployment record
+          DEPLOYMENT_RECORD="{
+            \"timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",
+            \"environment\": \"production\",
+            \"version\": \"${{ needs.pre-deployment-validation.outputs.image_tag }}\",
+            \"commit\": \"${{ github.sha }}\",
+            \"status\": \"success\",
+            \"deployed_by\": \"${{ github.actor }}\"
+          }"
+          
+          echo "Deployment record: $DEPLOYMENT_RECORD"
+          
+          # Store in deployment history (implementation depends on your system)
+          echo "$DEPLOYMENT_RECORD" > deployment-record.json
+
+      - name: Upload deployment record
+        uses: actions/upload-artifact@v3
+        with:
+          name: production-deployment-record
+          path: deployment-record.json
+
+  # Comprehensive notification
+  notify-production-deployment:
+    name: Notify Production Deployment
+    runs-on: ubuntu-latest
+    needs: [pre-deployment-validation, deploy-to-production, verify-production-deployment]
+    if: always()
+
+    steps:
+      - name: Determine deployment status
+        id: status
+        run: |
+          DEPLOY_STATUS="${{ needs.deploy-to-production.result }}"
+          VERIFY_STATUS="${{ needs.verify-production-deployment.result }}"
+          IMAGE_TAG="${{ needs.pre-deployment-validation.outputs.image_tag }}"
+          
+          if [[ "$DEPLOY_STATUS" == "success" && "$VERIFY_STATUS" == "success" ]]; then
+            STATUS="success"
+            MESSAGE="🎉 Production deployment successful!"
+            COLOR="good"
+          elif [[ "$DEPLOY_STATUS" == "success" && "$VERIFY_STATUS" != "success" ]]; then
+            STATUS="warning"
+            MESSAGE="⚠️ Production deployment completed but verification had issues"
+            COLOR="warning"
+          else
+            STATUS="failure"
+            MESSAGE="❌ Production deployment failed"
+            COLOR="danger"
+          fi
+          
+          echo "status=$STATUS" >> $GITHUB_OUTPUT
+          echo "message=$MESSAGE" >> $GITHUB_OUTPUT
+          echo "color=$COLOR" >> $GITHUB_OUTPUT
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Notify Slack
+        uses: 8398a7/action-slack@v3
+        with:
+          status: custom
+          channel: '#fpl-production'
+          custom_payload: |
+            {
+              "text": "${{ steps.status.outputs.message }}",
+              "attachments": [
+                {
+                  "color": "${{ steps.status.outputs.color }}",
+                  "fields": [
+                    {
+                      "title": "Environment",
+                      "value": "🔴 Production",
+                      "short": true
+                    },
+                    {
+                      "title": "Branch",
+                      "value": "${{ github.ref_name }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Version",
+                      "value": "${{ steps.status.outputs.image_tag }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Deployed by",
+                      "value": "${{ github.actor }}",
+                      "short": true
+                    },
+                    {
+                      "title": "Commit",
+                      "value": "<https://github.com/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>",
+                      "short": false
+                    }
+                  ],
+                  "actions": [
+                    {
+                      "type": "button",
+                      "text": "🌐 View Production",
+                      "url": "https://fpl-app.com"
+                    },
+                    {
+                      "type": "button",
+                      "text": "📊 Monitoring",
+                      "url": "https://monitoring.fpl-app.com"
+                    },
+                    {
+                      "type": "button",
+                      "text": "📜 Deployment Logs",
+                      "url": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                    }
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Notify Teams (Critical notifications)
+        if: steps.status.outputs.status == 'failure'
+        uses: ms-teams-deploy-card/ms-teams-deploy-card@v1.9.0
+        with:
+          webhook-uri: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          show-on-failure: true
+          show-on-start: false
+          title: "🚨 PRODUCTION DEPLOYMENT FAILED"
+          description: |
+            **Environment**: Production
+            **Status**: Failed
+            **Commit**: ${{ github.sha }}
+            **Branch**: ${{ github.ref_name }}
+            **Deployed by**: ${{ github.actor }}
+            
+            **Action Required**: Immediate investigation needed
